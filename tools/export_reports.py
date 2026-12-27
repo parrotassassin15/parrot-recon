@@ -199,6 +199,37 @@ def parse_api_authcheck(path: Path, domain: str) -> list[dict[str, str]]:
     return findings
 
 
+def parse_cloud_json(path: Path, domain: str) -> list[dict[str, str]]:
+    """Parse <domain>-cloud.json for PUBLIC/LISTABLE cloud storage buckets."""
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    findings: list[dict[str, str]] = []
+    for entry in data.get("buckets", []):
+        if not isinstance(entry, dict):
+            continue
+        classification = str(entry.get("classification") or "").upper()
+        if classification != "PUBLIC/LISTABLE":
+            continue
+        provider = str(entry.get("provider") or "Cloud Storage")
+        bucket = str(entry.get("bucket") or "")
+        url = str(entry.get("url") or domain)
+        status_code = entry.get("status_code", 200)
+        findings.append(
+            {
+                "tool": "cloud_recon",
+                "severity": "high",
+                "title": f"Publicly Listable {provider} Bucket: {bucket}" if bucket else f"Publicly Listable {provider} Bucket",
+                "target": url,
+                "detail": f"provider={provider} bucket={bucket} status={status_code} classification={classification}",
+            }
+        )
+    return findings
+
+
 def parse_nikto_file(path: Path, default_target: str) -> list[dict[str, str]]:
     """Parse a nikto text report file."""
     findings: list[dict[str, str]] = []
@@ -365,6 +396,7 @@ def export_reports(domain: str, results_dir: Path) -> tuple[Path, Path]:
     findings.extend(parse_cors_csv(results_dir / f"{domain}-cors.csv", domain))
     findings.extend(parse_shcheck(results_dir / f"{domain}-shcheck.txt", domain))
     findings.extend(parse_api_authcheck(results_dir / f"{domain}-api-authcheck.txt", domain))
+    findings.extend(parse_cloud_json(results_dir / f"{domain}-cloud.json", domain))
 
     nikto_files: list[Path] = []
     main_nikto = results_dir / f"nikto-{domain}.txt"

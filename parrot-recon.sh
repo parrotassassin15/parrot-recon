@@ -38,6 +38,10 @@ fi
 working_dir=$(cd -P -- "$(dirname -- "$0")" && pwd -P)
 results_dir=$working_dir/results
 tools_dir=$working_dir/tools
+python_bin="python3"
+if [ -x "$tools_dir/.venv/bin/python3" ]; then
+    python_bin="$tools_dir/.venv/bin/python3"
+fi
 tmp_dir=$(mktemp -d -t parrot-recon.XXXXXX)
 
 # Default options
@@ -198,14 +202,15 @@ usage() {
     echo "${green}Usage:${reset} $0 (-d <domain> | -l <targets.txt>) -t <scan-type> [options]"
     format_newline
     echo "Scan Types:"
-    echo "  ${red}API${reset} - Enumerates an API and finds common misconfigurations (requires -c)"
-    echo "  ${red}WEB${reset} - Enumerates a Web Application and runs vulnerability scanning"
-    echo "  ${red}ALL${reset} - Performs both API and Web enumeration"
+    echo "  ${red}API${reset}   - Enumerates an API and finds common misconfigurations (requires -c)"
+    echo "  ${red}WEB${reset}   - Enumerates a Web Application and runs vulnerability scanning"
+    echo "  ${red}CLOUD${reset} - Enumerates cloud storage buckets, DNS providers, and cloud exposure"
+    echo "  ${red}ALL${reset}   - Performs API, WEB, and CLOUD enumeration"
     format_newline
     echo "Options:"
     echo "  -d <domain>      Target domain (required unless -l is provided)"
     echo "  -l <file>        File containing target domains (one per line)"
-    echo "  -t <type>        Scan type: API | WEB | ALL (required, case insensitive)"
+    echo "  -t <type>        Scan type: API | WEB | CLOUD | ALL (required, case insensitive)"
     echo "  -w <wordlist>    Wordlist for content discovery (optional, WEB/ALL)"
     echo "  -c <collection>  API collection file: .json (Postman) or .yaml/.yml (OpenAPI) - required for API"
     echo "  -m <email>       Recipient email for SMTP completion notification"
@@ -702,7 +707,7 @@ web_scan() {
     local shcheck_cors_pid="" shcheck_cors_rc_file="$tmp_dir/shcheck-cors.rc" shcheck_cors_log="$tmp_dir/shcheck-cors.log"
     local shcheck_rc_file="$tmp_dir/shcheck.rc" cors_rc_file="$tmp_dir/cors.rc"
     local do_shcheck=0 do_cors=0
-    if require_tool python3 "Secure headers check"; then
+    if [ -x "$python_bin" ] || require_tool python3 "Secure headers check"; then
         should_skip_resume "Secure headers check" "$results_dir/$domain-shcheck.txt" || do_shcheck=1
         should_skip_resume "CORS enumeration" "$results_dir/$domain-cors.csv" || do_cors=1
         if [ "$do_shcheck" -eq 1 ] || [ "$do_cors" -eq 1 ]; then
@@ -711,13 +716,13 @@ web_scan() {
                 local sc_rc=0 sub_rc=0
                 if [ "$do_shcheck" -eq 1 ]; then
                     sub_rc=0
-                    python3 "$tools_dir/shcheck.py" "$target" > "$results_dir/$domain-shcheck.txt" 2>&1 || sub_rc=$?
+                    "$python_bin" "$tools_dir/shcheck.py" "$target" > "$results_dir/$domain-shcheck.txt" 2>&1 || sub_rc=$?
                     echo "$sub_rc" > "$shcheck_rc_file"
                     [ "$sub_rc" -eq 0 ] || sc_rc=1
                 fi
                 if [ "$do_cors" -eq 1 ]; then
                     sub_rc=0
-                    python3 "$tools_dir/cors_scanner.py" -u "$target" -csv "$results_dir/$domain-cors.csv" || sub_rc=$?
+                    "$python_bin" "$tools_dir/cors_scanner.py" -u "$target" -csv "$results_dir/$domain-cors.csv" || sub_rc=$?
                     echo "$sub_rc" > "$cors_rc_file"
                     [ "$sub_rc" -eq 0 ] || sc_rc=1
                 fi
@@ -879,15 +884,15 @@ web_scan() {
     fi
 
     if [ "$enable_owasp" -eq 1 ]; then
-        if require_tool python3 "OWASP active suite"; then
+        if [ -x "$python_bin" ] || require_tool python3 "OWASP active suite"; then
             step "Starting OWASP Automated Attack Suite (-O/--owasp)"
             if [ -f "$tools_dir/Injectus.py" ]; then
                 if ! should_skip_resume "Injectus (Open Redirect/CRLF)" "$results_dir/$domain-injectus.txt"; then
                     if [ -s "$crawl_urls_file" ]; then
-                        run_step "Injectus" bash -c 'python3 "$1" -f "$2" -w "$3" > "$4" 2>&1' _ "$tools_dir/Injectus.py" "$crawl_urls_file" "$threads" "$results_dir/$domain-injectus.txt" \
+                        run_step "Injectus" bash -c '"$1" "$2" -f "$3" -w "$4" > "$5" 2>&1' _ "$python_bin" "$tools_dir/Injectus.py" "$crawl_urls_file" "$threads" "$results_dir/$domain-injectus.txt" \
                             && saved "Injectus Results Saved To: $results_dir/$domain-injectus.txt" "$results_dir/$domain-injectus.txt"
                     else
-                        run_step "Injectus" bash -c 'python3 "$1" -u "$2" -w "$3" > "$4" 2>&1' _ "$tools_dir/Injectus.py" "$target" "$threads" "$results_dir/$domain-injectus.txt" \
+                        run_step "Injectus" bash -c '"$1" "$2" -u "$3" -w "$4" > "$5" 2>&1' _ "$python_bin" "$tools_dir/Injectus.py" "$target" "$threads" "$results_dir/$domain-injectus.txt" \
                             && saved "Injectus Results Saved To: $results_dir/$domain-injectus.txt" "$results_dir/$domain-injectus.txt"
                     fi
                 fi
@@ -899,7 +904,7 @@ web_scan() {
                         run_step "XSRFProbe" bash -c 'xsrfprobe -u "$1" -o "$2" > "$3" 2>&1' _ "$target" "$results_dir/$domain-xsrfprobe" "$results_dir/$domain-xsrfprobe.txt" \
                             && saved "XSRFProbe Results Saved To: $results_dir/$domain-xsrfprobe.txt" "$results_dir/$domain-xsrfprobe.txt"
                     else
-                        run_step "XSRFProbe" bash -c 'PYTHONPATH="$1" python3 -m xsrfprobe -u "$2" -o "$3" > "$4" 2>&1' _ "$tools_dir/XSRFProbe" "$target" "$results_dir/$domain-xsrfprobe" "$results_dir/$domain-xsrfprobe.txt" \
+                        run_step "XSRFProbe" bash -c 'PYTHONPATH="$1" "$2" -m xsrfprobe -u "$3" -o "$4" > "$5" 2>&1' _ "$tools_dir/XSRFProbe" "$python_bin" "$target" "$results_dir/$domain-xsrfprobe" "$results_dir/$domain-xsrfprobe.txt" \
                             && saved "XSRFProbe Results Saved To: $results_dir/$domain-xsrfprobe.txt" "$results_dir/$domain-xsrfprobe.txt"
                     fi
                 fi
@@ -907,7 +912,7 @@ web_scan() {
 
             if [ -f "$tools_dir/FDsploit/fdsploit.py" ]; then
                 if ! should_skip_resume "FDsploit (LFI/traversal)" "$results_dir/$domain-fdsploit.txt"; then
-                    run_step "FDsploit" bash -c 'python3 "$1" -u "$2" > "$3" 2>&1' _ "$tools_dir/FDsploit/fdsploit.py" "$target" "$results_dir/$domain-fdsploit.txt" \
+                    run_step "FDsploit" bash -c '"$1" "$2" -u "$3" > "$4" 2>&1' _ "$python_bin" "$tools_dir/FDsploit/fdsploit.py" "$target" "$results_dir/$domain-fdsploit.txt" \
                         && saved "FDsploit Results Saved To: $results_dir/$domain-fdsploit.txt" "$results_dir/$domain-fdsploit.txt"
                 fi
             fi
@@ -925,7 +930,7 @@ web_scan() {
                 fi
                 if [ -n "$jwt_tok" ]; then
                     if ! should_skip_resume "jwt_tool" "$results_dir/$domain-jwt.txt"; then
-                        run_step "jwt_tool" bash -c 'python3 "$1" "$2" -M at -t "$3" > "$4" 2>&1' _ "$tools_dir/jwt_tool.py" "$jwt_tok" "$target" "$results_dir/$domain-jwt.txt" \
+                        run_step "jwt_tool" bash -c '"$1" "$2" "$3" -M at -t "$4" > "$5" 2>&1' _ "$python_bin" "$tools_dir/jwt_tool.py" "$jwt_tok" "$target" "$results_dir/$domain-jwt.txt" \
                             && saved "JWT Tool Results Saved To: $results_dir/$domain-jwt.txt" "$results_dir/$domain-jwt.txt"
                     fi
                 else
@@ -939,9 +944,51 @@ web_scan() {
     return 0
 }
 
+cloud_scan() {
+    format_newline
+    step "Starting Cloud Reconnaissance for $domain"
+
+    local target_scheme="$scheme"
+    if [ -z "$target_scheme" ]; then
+        target_scheme=$(detect_scheme "$domain")
+        [ -z "$target_scheme" ] && target_scheme="https"
+    fi
+    local target="$target_scheme://$domain"
+
+    if [ -f "$tools_dir/cloud_recon.py" ] && { [ -x "$python_bin" ] || require_tool python3 "Cloud storage & DNS recon"; }; then
+        if ! should_skip_resume "Cloud storage & DNS recon" "$results_dir/$domain-cloud.json"; then
+            run_step "Cloud recon" "$python_bin" "$tools_dir/cloud_recon.py" --domain "$domain" --results-dir "$results_dir" --threads "$threads" \
+                && saved "Cloud Recon Results Saved To: $results_dir/$domain-cloud.txt" "$results_dir/$domain-cloud.txt"
+        fi
+    fi
+
+    if have cloud_enum; then
+        if ! should_skip_resume "cloud_enum" "$results_dir/$domain-cloud-enum.txt"; then
+            local brand_kw="${domain%%.*}"
+            run_step "cloud_enum" cloud_enum -k "$brand_kw" -t "$threads" -l "$results_dir/$domain-cloud-enum.txt" \
+                && saved "cloud_enum Results Saved To: $results_dir/$domain-cloud-enum.txt" "$results_dir/$domain-cloud-enum.txt"
+        fi
+    fi
+
+    if have asnmap; then
+        if ! should_skip_resume "asnmap" "$results_dir/$domain-asnmap.txt"; then
+            run_step "asnmap" asnmap -d "$domain" -silent -o "$results_dir/$domain-asnmap.txt" \
+                && saved "asnmap Results Saved To: $results_dir/$domain-asnmap.txt" "$results_dir/$domain-asnmap.txt"
+        fi
+    fi
+
+    if have nuclei; then
+        if ! should_skip_resume "Nuclei cloud scans" "$results_dir/nuclei-cloud-$domain.txt"; then
+            run_step "Nuclei (cloud)" nuclei -u "$target" -tags cloud,s3,exposure -c "$threads" "${pd_http_args[@]}" -o "$results_dir/nuclei-cloud-$domain.txt" \
+                && saved "Nuclei Cloud Results Saved To: $results_dir/nuclei-cloud-$domain.txt" "$results_dir/nuclei-cloud-$domain.txt"
+        fi
+    fi
+}
+
 scan_all() {
     api_scan
     web_scan
+    cloud_scan
 }
 
 # ---------------------------------------------------------------------------
@@ -1390,7 +1437,7 @@ fi
 type=$(echo "$type" | tr '[:lower:]' '[:upper:]')
 
 case "$type" in
-    API|WEB|ALL ) ;;
+    API|WEB|CLOUD|ALL ) ;;
     * )
         echo "${red}Unknown scan type: $type${reset}"
         usage
@@ -1460,12 +1507,17 @@ scan_config() {
             ok "Running a WEB scan on $domain"
             web_scan
             ;;
+        "CLOUD" )
+            ok "Running a CLOUD scan on $domain"
+            cloud_scan
+            ;;
         "ALL" )
-            ok "Running both API and WEB scans on $domain"
+            ok "Running API, WEB, and CLOUD scans on $domain"
             if [ -n "$api_collection" ]; then
                 scan_all
             else
                 web_scan
+                cloud_scan
             fi
             ;;
     esac

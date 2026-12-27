@@ -18,7 +18,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "webdav"))
+sys.path.insert(0, str(REPO_ROOT / "tools"))
 
+import cloud_recon  # noqa: E402
 import serve_results  # noqa: E402
 
 
@@ -366,6 +368,7 @@ class TestParrotReconCLI(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("-T, --threads", proc.stdout)
+        self.assertIn("CLOUD", proc.stdout)
 
     def test_invalid_threads_zero_exits_nonzero(self) -> None:
         proc = subprocess.run(
@@ -375,6 +378,100 @@ class TestParrotReconCLI(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(proc.returncode, 0)
+
+
+class TestCloudRecon(unittest.TestCase):
+    """Tests for tools/cloud_recon.py and export_reports.py cloud integration."""
+
+    EXPORT_SCRIPT = str(REPO_ROOT / "tools" / "export_reports.py")
+
+    def test_bucket_classification_offline(self) -> None:
+        import urllib.error
+
+        class _FakeResp:
+            def __init__(self, status: int) -> None:
+                self.status = status
+
+            def close(self) -> None:
+                return None
+
+        def fake_opener(req, timeout=4.0):  # noqa: ANN001
+            url = req.full_url
+            if "acme-assets.s3.amazonaws.com" in url:
+                return _FakeResp(200)
+            if "storage.googleapis.com/acme-backup/" in url:
+                raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+            if "acme-dev.blob.core.windows.net" in url:
+                raise TimeoutError("timed out")
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+        results = cloud_recon.scan_buckets("acme", threads=4, opener=fake_opener)
+        self.assertEqual(len(results), 2)
+
+        by_bucket = {(r["provider"], r["bucket"]): r for r in results}
+        self.assertEqual(by_bucket[("AWS S3", "acme-assets")]["classification"], "PUBLIC/LISTABLE")
+        self.assertEqual(by_bucket[("AWS S3", "acme-assets")]["status_code"], 200)
+        self.assertEqual(by_bucket[("GCP Storage", "acme-backup")]["classification"], "EXISTS/PRIVATE")
+        self.assertEqual(by_bucket[("GCP Storage", "acme-backup")]["status_code"], 403)
+
+    def test_export_reports_parses_cloud_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            results_dir = Path(tmp)
+            buckets = [
+                {
+                    "provider": "AWS S3",
+                    "bucket": "example-assets",
+                    "url": "https://example-assets.s3.amazonaws.com/",
+                    "status_code": 200,
+                    "classification": "PUBLIC/LISTABLE",
+                },
+                {
+                    "provider": "GCP Storage",
+                    "bucket": "example-backup",
+                    "url": "https://storage.googleapis.com/example-backup/",
+                    "status_code": 403,
+                    "classification": "EXISTS/PRIVATE",
+                },
+            ]
+            dns_fps = [
+                {
+                    "host": "www.example.com",
+                    "record_type": "CNAME",
+                    "value": "d111111abcdef8.cloudfront.net.",
+                    "provider": "AWS CloudFront",
+                }
+            ]
+            txt_path, json_path = cloud_recon.write_outputs(
+                "example.com", "example", results_dir, buckets, dns_fps
+            )
+            self.assertTrue(txt_path.is_file())
+            self.assertTrue(json_path.is_file())
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    self.EXPORT_SCRIPT,
+                    "--domain",
+                    "example.com",
+                    "--results-dir",
+                    str(results_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            report = json.loads((results_dir / "example.com-findings.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["summary"]["total_findings"], 1)
+            self.assertEqual(report["summary"]["by_severity"]["high"], 1)
+            self.assertEqual(report["findings"][0]["tool"], "cloud_recon")
+            self.assertEqual(report["findings"][0]["severity"], "high")
+            self.assertIn("example-assets", report["findings"][0]["title"])
+
+            sarif = json.loads((results_dir / "example.com-findings.sarif").read_text(encoding="utf-8"))
+            self.assertEqual(len(sarif["runs"][0]["results"]), 1)
+            self.assertEqual(sarif["runs"][0]["results"][0]["level"], "error")
 
 
 if __name__ == "__main__":
