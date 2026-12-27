@@ -26,6 +26,9 @@
 # GitHub Personal Access Token for GitHub dorking / secret / subdomain checks
 # GITHUB_TOKEN=""
 
+# Optional NIST NVD API v2.0 key for higher rate limits in tools/cve_lookup.py
+# NVD_API_KEY=""
+
 # Custom HTTP headers (semicolon- or newline-separated, used by sqlprobe)
 # RECON_HEADERS="Authorization: Bearer <token>; X-Scope: bugbounty"
 

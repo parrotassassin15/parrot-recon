@@ -1082,6 +1082,14 @@ web_scan() {
         fi
     fi
 
+    if [ -f "$working_dir/tools/cve_lookup.py" ] && { [ -x "$python_bin" ] || require_tool python3 "CVE version lookup"; }; then
+        if ! should_skip_resume "CVE version lookup" "$results_dir/$domain-cves.json"; then
+            step "Running Passive CVE Version Lookup"
+            run_step "CVE version lookup" "$python_bin" "$working_dir/tools/cve_lookup.py" --domain "$domain" --results-dir "$results_dir" --threads "$threads" \
+                && saved "CVE Lookup Results Saved To: $results_dir/$domain-cves.txt" "$results_dir/$domain-cves.txt"
+        fi
+    fi
+
     if have gowitness && [ -s "$live_urls_file" ]; then
         local screenshots_dir="$results_dir/screenshots-$domain"
         if [ -n "$(ls -A "$screenshots_dir" 2>/dev/null)" ] && should_skip_resume "Visual screenshots (gowitness)" "$screenshots_dir"; then

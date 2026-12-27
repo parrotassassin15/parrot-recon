@@ -111,6 +111,7 @@ flowchart LR
 #### 2. Web, API, AI & Active Probes
 - **Crawl & Triage:** `httpx`, `katana`, `gau`, plus `gf`-style parameter bucketing (`sqli`, `xss`, `ssrf`, `lfi`, `redirect`, `idor`).
 - **Vulns & Config:** `nuclei` (supports `INTERACTSH_SERVER`), `nikto`, `cmsmap`, `sslyze`, `shcheck.py`, `cors_scanner.py`, `headi`, `ffuf`/`dirsearch` (`-w`).
+- **CVE Version Lookup:** `tools/cve_lookup.py` extracts software/service versions from `httpx` and `nmap -sV` and queries NIST NVD API v2.0 (works in `--passive` mode too).
 - **Secrets & Modern Endpoints:** `tools/secrets_and_api.py` scans JS files for masked secrets and probes GraphQL, OpenAPI/Swagger, `/v1/models`, `/api/tags`, `/mcp`, and `/sse`.
 - **Deep Web & Mail Checks:** `tools/hacktricks_checks.py` (SPF/DMARC/AXFR, `.git`/`.env`/OIDC/Firebase, `X-Forwarded-Host` cache canary, GitHub leaks) and `tools/advanced_web_checks.py` (OAuth `redirect_uri`/`state`, HTTP desync, SSTI & prototype pollution).
 - **SQL Error Probe:** `tools/main.go` tests parameterized URLs with baseline diffing and DB error signatures.
@@ -165,6 +166,7 @@ Copy `parrot-recon.cfg.example` to `parrot-recon.cfg` (auto-loaded on startup) o
 | `RECON_THREADS` / `PASSIVE_ONLY` | Default thread count (`10`) and passive mode (`1`) |
 | `INTERACTSH_SERVER` | Out-of-band `interactsh` URL passed to `nuclei -is` |
 | `GITHUB_TOKEN` | GitHub PAT for optional public code leak search |
+| `NVD_API_KEY` | Optional NIST NVD API v2.0 key for higher-rate CVE version lookups |
 | `RECON_HEADERS` / `RECON_JWT` | Default headers and JWT for `jwt_tool.py` |
 | `RECON_PORT` / `RECON_SERVER_TOKEN` | Dashboard port (`8098`) and optional Bearer/`?token=` auth |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`, `SMTP_TLS`, `MAIL_TO` | SMTP alert configuration |
@@ -201,6 +203,7 @@ results/
 ├── <domain>-tcp-scan.{nmap,gnmap,xml}                Nmap TCP scan
 ├── <domain>-udp-scan.{nmap,gnmap,xml}                Nmap UDP scan (-u)
 ├── <domain>-net-services.{txt,json}                  SMTP/SNMP/SMB/LDAP findings
+├── <domain>-cves.{txt,json}                          Software/service version CVE matches (NVD API v2.0)
 ├── <domain>-httpx.txt                                Live HTTP probe results
 ├── <domain>-crawl-urls.txt                           Crawled URLs (katana + gau)
 ├── <domain>-params-{sqli,xss,ssrf,lfi,redirect,idor}.txt

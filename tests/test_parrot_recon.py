@@ -1126,5 +1126,109 @@ class TestNetworkEnum(unittest.TestCase):
             self.assertEqual({f["tool"] for f in report["findings"]}, {"network_enum"})
 
 
+class TestCveLookup(unittest.TestCase):
+    """Tests for tools/cve_lookup.py and export_reports integration."""
+
+    EXPORT_SCRIPT = str(REPO_ROOT / "tools" / "export_reports.py")
+
+    def test_extract_versions_from_httpx_and_nmap(self) -> None:
+        import cve_lookup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results_dir = Path(tmp)
+            (results_dir / "example.com-httpx.txt").write_text(
+                "https://example.com [200] [Apache/2.4.49,PHP/7.4.3]\n",
+                encoding="utf-8",
+            )
+            (results_dir / "example.com-tcp-scan.nmap").write_text(
+                "Nmap scan report for 192.0.2.10\n"
+                "22/tcp open  ssh     OpenSSH 8.2p1 Ubuntu 4ubuntu0.5\n",
+                encoding="utf-8",
+            )
+
+            detected = cve_lookup.collect_detected_versions(results_dir, "example.com")
+            pairs = {(d["software"], d["version"]) for d in detected}
+            self.assertIn(("OpenSSH", "8.2p1"), pairs)
+            self.assertIn(("Apache", "2.4.49"), pairs)
+            self.assertIn(("PHP", "7.4.3"), pairs)
+
+    def test_query_nvd_and_export_reports(self) -> None:
+        import cve_lookup
+
+        nvd_payload = {
+            "vulnerabilities": [
+                {
+                    "cve": {
+                        "id": "CVE-2021-41773",
+                        "descriptions": [
+                            {"lang": "en", "value": "Path traversal in Apache HTTP Server 2.4.49."}
+                        ],
+                        "metrics": {
+                            "cvssMetricV31": [
+                                {"cvssData": {"baseScore": 7.5, "baseSeverity": "HIGH"}}
+                            ]
+                        },
+                    }
+                }
+            ]
+        }
+
+        class _FakeResp:
+            status = 200
+
+            def read(self, _limit: int = -1) -> bytes:
+                return json.dumps(nvd_payload).encode("utf-8")
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                pass
+
+        class _FakeOpener:
+            def open(self, _req: object, timeout: float = 5.0) -> _FakeResp:
+                del timeout
+                return _FakeResp()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results_dir = Path(tmp)
+            (results_dir / "example.com-httpx.txt").write_text(
+                "https://example.com [200] [Apache/2.4.49]\n",
+                encoding="utf-8",
+            )
+            detected, findings = cve_lookup.run_cve_lookup(
+                "example.com", results_dir, opener=_FakeOpener()
+            )
+            self.assertEqual(len(detected), 1)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0]["cve_id"], "CVE-2021-41773")
+            self.assertEqual(findings[0]["severity"], "high")
+
+            txt_path, json_path = cve_lookup.write_outputs(
+                "example.com", results_dir, detected, findings
+            )
+            self.assertTrue(txt_path.is_file() and json_path.is_file())
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    self.EXPORT_SCRIPT,
+                    "--domain",
+                    "example.com",
+                    "--results-dir",
+                    str(results_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = json.loads((results_dir / "example.com-findings.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["summary"]["total_findings"], 1)
+            self.assertEqual(report["summary"]["by_severity"]["high"], 1)
+            self.assertEqual(report["findings"][0]["tool"], "cve_lookup")
+            self.assertIn("CVE-2021-41773", report["findings"][0]["title"])
+
+
 if __name__ == "__main__":
     unittest.main()

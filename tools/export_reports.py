@@ -323,6 +323,41 @@ def parse_hacktricks_json(path: Path, domain: str) -> list[dict[str, str]]:
     return findings
 
 
+def parse_cves_json(path: Path, domain: str) -> list[dict[str, str]]:
+    """Parse <domain>-cves.json produced by cve_lookup.py."""
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return []
+
+    findings: list[dict[str, str]] = []
+    for entry in data.get("findings", []):
+        if not isinstance(entry, dict):
+            continue
+        cve_id = str(entry.get("cve_id") or "")
+        if not cve_id:
+            continue
+        severity = normalize_severity(str(entry.get("severity") or "medium"))
+        software = str(entry.get("software") or "")
+        version = str(entry.get("version") or "")
+        target = str(entry.get("target") or domain)
+        score = entry.get("cvss_score")
+        desc = str(entry.get("description") or "")
+        score_str = f"CVSS {score}" if score is not None else "CVSS N/A"
+        findings.append(
+            {
+                "tool": "cve_lookup",
+                "severity": severity,
+                "title": f"{cve_id}: {software} {version}".strip(),
+                "target": target,
+                "detail": f"{score_str} - {desc}".strip(" -"),
+            }
+        )
+    return findings
+
+
 def _parse_standard_findings_json(
     path: Path, domain: str, tool_name: str, default_category: str
 ) -> list[dict[str, str]]:
@@ -537,6 +572,7 @@ def export_reports(domain: str, results_dir: Path) -> tuple[Path, Path]:
     findings.extend(parse_hacktricks_json(results_dir / f"{domain}-hacktricks.json", domain))
     findings.extend(parse_advanced_web_json(results_dir / f"{domain}-advanced-web.json", domain))
     findings.extend(parse_net_services_json(results_dir / f"{domain}-net-services.json", domain))
+    findings.extend(parse_cves_json(results_dir / f"{domain}-cves.json", domain))
 
     nikto_files: list[Path] = []
     main_nikto = results_dir / f"nikto-{domain}.txt"
