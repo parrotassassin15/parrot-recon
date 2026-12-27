@@ -12,7 +12,7 @@ Thanks for helping improve **Parrot Recon**!
 
 ```bash
 # 1. Shell syntax & lint
-bash -n parrot-recon.sh install-archlinux.sh install-debian.sh tools/*.sh
+bash -n parrot-recon.sh install.sh tools/*.sh
 shellcheck --severity=warning *.sh tools/*.sh
 
 # 2. Python syntax & unit tests

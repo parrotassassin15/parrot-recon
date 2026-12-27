@@ -44,8 +44,8 @@
 
 ```bash
 git clone https://github.com/parrotassassin15/parrot-recon.git && cd parrot-recon
-chmod +x install-archlinux.sh install-debian.sh parrot-recon.sh
-sudo ./install-archlinux.sh   # or: sudo ./install-debian.sh
+chmod +x install.sh parrot-recon.sh
+sudo ./install.sh
 ```
 
 ### Docker

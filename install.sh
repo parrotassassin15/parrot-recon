@@ -1,7 +1,36 @@
 #!/bin/bash
 
-# Shared installer helpers for install-archlinux.sh and install-debian.sh.
-# Expects $working_dir, $tools_dir, $red, $green, $white to be set by caller.
+# banner
+cat << "EOF"
+    ____  ____ _______________  / /______   ________  _________  ____
+   / __ \/ __ `/ ___/ ___/ __ \/ __/ ___/  / ___/ _ \/ ___/ __ \/ __ \
+  / /_/ / /_/ / /  / /  / /_/ / /_(__  )  / /  /  __/ /__/ /_/ / / / /
+ / .___/\__,_/_/  /_/   \____/\__/____/  /_/   \___/\___/\____/_/ /_/
+/_/
+    _            __        ____
+   (_)___  _____/ /_____ _/ / /__  _____
+  / / __ \/ ___/ __/ __ `/ / / _ \/ ___/
+ / / / / (__  ) /_/ /_/ / / /  __/ /
+/_/_/ /_/____/\__/\__,_/_/_/\___/_/
+
+
+
+   /.\
+   |  \
+   /   \
+  //  /
+  |/ /\__________________________________________________
+ / /
+/ /
+\/
+EOF
+
+# sets up environment variables and terminal colors
+red=$(tput setaf 1 2>/dev/null || true)
+green=$(tput setaf 2 2>/dev/null || true)
+white=$(tput setaf 7 2>/dev/null || true)
+working_dir=$(cd -P -- "$(dirname -- "$0")" && pwd -P)
+tools_dir=$working_dir/tools
 
 DRY_RUN=0
 
@@ -13,6 +42,9 @@ print_install_usage() {
   local script_name="${1:-$0}"
   cat <<EOF
 Usage: sudo $script_name [OPTIONS]
+
+Auto-detects Arch Linux (pacman + BlackArch) or Debian/Ubuntu/Kali (apt)
+and installs only missing dependencies for Parrot-Recon.
 
 Options:
   -n, --dry-run   Check what is already installed vs missing without making changes
@@ -66,6 +98,16 @@ record_installed() {
 record_failed() {
   SUMMARY_FAILED+=("$1")
   echo "$red[!] Failed: $1$white"
+}
+
+detect_distro_family() {
+  if command -v pacman >/dev/null 2>&1; then
+    echo "arch"
+  elif command -v apt-get >/dev/null 2>&1; then
+    echo "debian"
+  else
+    echo "unsupported"
+  fi
 }
 
 install_system_packages() {
@@ -237,7 +279,6 @@ clone_or_check_repo() {
       record_failed "repo:$name"
     fi
   else
-    # Directory exists without .git
     record_already "repo:$name"
   fi
 }
@@ -309,7 +350,6 @@ install_requirements_if_missing() {
     raw_line="${raw_line%%#*}"
     raw_line="$(printf '%s' "$raw_line" | tr -d '\r' | xargs)"
     [ -z "$raw_line" ] && continue
-    # Strip extras ([...]) and version constraints (==, >=, <=, ~=, !=, <, >)
     pkg_name="$(printf '%s' "$raw_line" | sed -E 's/\[[^]]*\]//g; s/[=<>!~].*//; s/[[:space:]]+//g')"
     [ -z "$pkg_name" ] && continue
     if ! venv_has_pip_pkg "$pkg_name"; then
@@ -396,31 +436,6 @@ install_jwt_tool_if_missing() {
   fi
 }
 
-run_common_tool_setup() {
-  echo "$red[+] Installing Golang Tools For Parrot-Recon$white"
-  install_go_tools
-
-  echo "$red[+] Checking/Cloning Git Repos For Parrot-Recon$white"
-  clone_or_check_repo "CMSmap"    "https://github.com/Dionach/CMSmap"       "$tools_dir/CMSmap"
-  clone_or_check_repo "headi"     "https://github.com/mlcsec/headi"         "$tools_dir/headi"
-  clone_or_check_repo "Injectus"  "https://github.com/BountyStrike/Injectus" "$tools_dir/Injectus"
-  clone_or_check_repo "FDsploit"  "https://github.com/chrispetrou/FDsploit"  "$tools_dir/FDsploit"
-  clone_or_check_repo "XSRFProbe" "https://github.com/0xInfection/XSRFProbe" "$tools_dir/XSRFProbe"
-  clone_or_check_repo "jwt_tool"  "https://github.com/ticarpi/jwt_tool.git"  "$tools_dir/jwt_tool"
-
-  echo "$red[+] Setting up Python venv at $tools_dir/.venv$white"
-  ensure_python_venv
-  install_pip_pkg_if_missing "cloud_enum" "cloud_enum"
-
-  echo "$red[+] Checking/Installing Python & Custom Tools$white"
-  install_pip_pkg_if_missing "cmsmap" "$tools_dir/CMSmap"
-  install_headi_if_missing
-  install_injectus_if_missing
-  install_requirements_if_missing "FDsploit" "$tools_dir/FDsploit/requirements.txt"
-  install_pip_pkg_if_missing "XSRFProbe" "$tools_dir/XSRFProbe"
-  install_jwt_tool_if_missing
-}
-
 print_install_summary() {
   echo ""
   echo "$green================ Install Summary ================$white"
@@ -443,3 +458,68 @@ print_install_summary() {
   fi
   echo "$green=================================================$white"
 }
+
+parse_install_args "$0" "$@"
+require_root_unless_dry_run
+
+distro_family="$(detect_distro_family)"
+echo "$green[+] Detected platform: $distro_family$white"
+echo "$green[+] Installing Tools Required For Parrot-Recon$white"
+
+case "$distro_family" in
+  arch)
+    if [ -f /etc/pacman.d/blackarch-mirrorlist ]; then
+      record_already "repo:blackarch"
+    elif [ "$DRY_RUN" -eq 1 ]; then
+      record_installed "repo:blackarch"
+    else
+      curl -O https://blackarch.org/strap.sh && chmod +x strap.sh && ./strap.sh \
+        && record_installed "repo:blackarch" \
+        || record_failed "repo:blackarch"
+    fi
+
+    echo "$red[+] Installing Pacman Packages For Parrot-Recon$white"
+    install_system_packages pacman \
+      nmap hydra nikto amass dirsearch ffuf sslyze sublist3r wpscan wafw00f \
+      perl-xml-writer go lynx git curl bind libpcap seclists python python-pip
+    ;;
+  debian)
+    echo "$red[+] Installing Apt Packages For Parrot-Recon$white"
+    install_system_packages apt \
+      nmap hydra nikto amass dirsearch ffuf sslyze sublist3r wpscan wafw00f \
+      libxml-writer-perl golang-go lynx git curl dnsutils libpcap-dev seclists python3-venv python3-pip
+    ;;
+  *)
+    echo "$red[!] Unsupported distribution: neither pacman nor apt-get found.$white"
+    exit 1
+    ;;
+esac
+
+echo "$red[+] Installing Golang Tools For Parrot-Recon$white"
+install_go_tools
+
+echo "$red[+] Checking/Cloning Git Repos For Parrot-Recon$white"
+clone_or_check_repo "CMSmap"    "https://github.com/Dionach/CMSmap"        "$tools_dir/CMSmap"
+clone_or_check_repo "headi"     "https://github.com/mlcsec/headi"          "$tools_dir/headi"
+clone_or_check_repo "Injectus"  "https://github.com/BountyStrike/Injectus" "$tools_dir/Injectus"
+clone_or_check_repo "FDsploit"  "https://github.com/chrispetrou/FDsploit"  "$tools_dir/FDsploit"
+clone_or_check_repo "XSRFProbe" "https://github.com/0xInfection/XSRFProbe" "$tools_dir/XSRFProbe"
+clone_or_check_repo "jwt_tool"  "https://github.com/ticarpi/jwt_tool.git"  "$tools_dir/jwt_tool"
+
+echo "$red[+] Setting up Python venv at $tools_dir/.venv$white"
+ensure_python_venv
+install_pip_pkg_if_missing "cloud_enum" "cloud_enum"
+
+echo "$red[+] Checking/Installing Python & Custom Tools$white"
+install_pip_pkg_if_missing "cmsmap" "$tools_dir/CMSmap"
+install_headi_if_missing
+install_injectus_if_missing
+install_requirements_if_missing "FDsploit" "$tools_dir/FDsploit/requirements.txt"
+install_pip_pkg_if_missing "XSRFProbe" "$tools_dir/XSRFProbe"
+install_jwt_tool_if_missing
+
+echo "$green[+] WebDAV/results server ready: python3 $working_dir/webdav/serve_results.py$white"
+print_install_summary
+
+echo "$green[+] Script Done!"
+echo "$green[+] You are Ready To Use Parrot-Recon!$white"
