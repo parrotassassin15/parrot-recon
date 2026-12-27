@@ -50,6 +50,7 @@ echo "$red[+] Installing Golang Tools For Parrot-Recon$white"
 go install -v github.com/lukasikic/subzy@latest
 go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
 go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@latest
+go install -v github.com/projectdiscovery/alterx/cmd/alterx@latest
 go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest
 go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@latest
 go install -v github.com/projectdiscovery/katana/cmd/katana@latest

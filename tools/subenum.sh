@@ -124,6 +124,24 @@ src_subfinder
 src_sublist3r
 
 sort -u "$raw" > "$tmp/final"
+
+if [ -s "$tmp/final" ] && have alterx && have dnsx && [ "${PASSIVE_ONLY:-0}" != "1" ] && [ "${PASSIVE_ONLY:-0}" != "true" ]; then
+    note "Permuting and resolving subdomains with alterx + dnsx"
+    alterx_threads=${RECON_THREADS:-25}
+    if have timeout; then
+        alterx -silent < "$tmp/final" 2>/dev/null | timeout 120 dnsx -silent -t "$alterx_threads" 2>/dev/null | filter_domain > "$tmp/alterx" || true
+    else
+        alterx -silent < "$tmp/final" 2>/dev/null | dnsx -silent -t "$alterx_threads" 2>/dev/null | filter_domain > "$tmp/alterx" || true
+    fi
+    if [ -s "$tmp/alterx" ]; then
+        cat "$tmp/alterx" >> "$tmp/final"
+        sort -u "$tmp/final" -o "$tmp/final"
+        note "alterx+dnsx -> $(wc -l < "$tmp/alterx") resolved (total $(wc -l < "$tmp/final") unique)"
+    else
+        note "alterx+dnsx -> nothing"
+    fi
+fi
+
 total=$(wc -l < "$tmp/final")
 
 if [ -n "$outfile" ]; then

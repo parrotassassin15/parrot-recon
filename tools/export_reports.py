@@ -323,6 +323,48 @@ def parse_hacktricks_json(path: Path, domain: str) -> list[dict[str, str]]:
     return findings
 
 
+def _parse_standard_findings_json(
+    path: Path, domain: str, tool_name: str, default_category: str
+) -> list[dict[str, str]]:
+    """Parse a standard {findings: [{category, severity, title, target, detail}]} JSON file."""
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return []
+
+    findings: list[dict[str, str]] = []
+    for entry in data.get("findings", []):
+        if not isinstance(entry, dict):
+            continue
+        severity = normalize_severity(str(entry.get("severity") or "info"))
+        category = str(entry.get("category") or default_category)
+        title = str(entry.get("title") or f"{tool_name}: {category}")
+        target = str(entry.get("target") or domain)
+        detail = str(entry.get("detail") or f"category={category}")
+        findings.append(
+            {
+                "tool": tool_name,
+                "severity": severity,
+                "title": title,
+                "target": target,
+                "detail": detail,
+            }
+        )
+    return findings
+
+
+def parse_advanced_web_json(path: Path, domain: str) -> list[dict[str, str]]:
+    """Parse <domain>-advanced-web.json produced by advanced_web_checks.py."""
+    return _parse_standard_findings_json(path, domain, "advanced_web_checks", "advanced_web")
+
+
+def parse_net_services_json(path: Path, domain: str) -> list[dict[str, str]]:
+    """Parse <domain>-net-services.json produced by network_enum.py."""
+    return _parse_standard_findings_json(path, domain, "network_enum", "net_services")
+
+
 def parse_nikto_file(path: Path, default_target: str) -> list[dict[str, str]]:
     """Parse a nikto text report file."""
     findings: list[dict[str, str]] = []
@@ -493,6 +535,8 @@ def export_reports(domain: str, results_dir: Path) -> tuple[Path, Path]:
     findings.extend(parse_secrets_json(results_dir / f"{domain}-secrets.json", domain))
     findings.extend(parse_api_ai_json(results_dir / f"{domain}-api-ai.json", domain))
     findings.extend(parse_hacktricks_json(results_dir / f"{domain}-hacktricks.json", domain))
+    findings.extend(parse_advanced_web_json(results_dir / f"{domain}-advanced-web.json", domain))
+    findings.extend(parse_net_services_json(results_dir / f"{domain}-net-services.json", domain))
 
     nikto_files: list[Path] = []
     main_nikto = results_dir / f"nikto-{domain}.txt"

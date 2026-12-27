@@ -828,5 +828,303 @@ class TestHacktricksChecks(unittest.TestCase):
             self.assertEqual(len(sarif["runs"][0]["results"]), 2)
 
 
+class TestAdvancedWebChecks(unittest.TestCase):
+    """Tests for tools/advanced_web_checks.py."""
+
+    EXPORT_SCRIPT = str(REPO_ROOT / "tools" / "export_reports.py")
+
+    def test_oauth_redirect_uri_canary_and_missing_state(self) -> None:
+        import advanced_web_checks
+
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes, headers: dict[str, str] | None = None) -> None:
+                self.status = status
+                self._body = body
+                self.headers = headers or {}
+
+            def read(self, _limit: int = -1) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                pass
+
+        class _FakeOpener:
+            def open(self, req: object, timeout: float = 4.0) -> _FakeResp:
+                del timeout
+                url = getattr(req, "full_url", "")
+                if url.endswith("/.well-known/openid-configuration"):
+                    return _FakeResp(
+                        200,
+                        b'{"authorization_endpoint": "https://example.com/oauth/authorize"}',
+                    )
+                if url.endswith("/.well-known/oauth-authorization-server"):
+                    return _FakeResp(
+                        200,
+                        b'{"authorization_endpoint": "https://example.com/oauth2/auth"}',
+                    )
+                if url.startswith("https://example.com/oauth/authorize?"):
+                    raise urllib.error.HTTPError(
+                        url,
+                        302,
+                        "Found",
+                        {"Location": "https://evil.parrot-canary.example/cb?code=abc"},
+                        None,
+                    )
+                if url.startswith("https://example.com/oauth2/auth?"):
+                    return _FakeResp(200, b"<html>Login</html>")
+                return _FakeResp(404, b"Not Found")
+
+        opener = _FakeOpener()
+        findings = advanced_web_checks.audit_oauth_oidc("https://example.com", opener, opener, {})
+        titles = {f["title"] for f in findings}
+        self.assertIn("OAuth/OIDC Open Redirect via redirect_uri", titles)
+        self.assertIn("OAuth/OIDC Authorization Endpoint Accepts Missing state", titles)
+
+    def test_ssti_baseline_diffing(self) -> None:
+        import advanced_web_checks
+
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes) -> None:
+                self.status = status
+                self._body = body
+                self.headers = {}
+
+            def read(self, _limit: int = -1) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                pass
+
+        class _FakeOpener:
+            def open(self, req: object, timeout: float = 4.0) -> _FakeResp:
+                del timeout
+                url = getattr(req, "full_url", "")
+                if "vuln=1" in url:
+                    return _FakeResp(200, b"Hello world")
+                if "vuln=%7B%7B7%2A7%7D%7D" in url:
+                    return _FakeResp(200, b"Hello 49")
+                if "safe=1" in url:
+                    return _FakeResp(200, b"Page 49 of 100")
+                if "safe=%7B%7B7%2A7%7D%7D" in url or "safe=%24%7B7%2A7%7D" in url:
+                    return _FakeResp(200, b"Page 49 of 100")
+                return _FakeResp(200, b"ok")
+
+        opener = _FakeOpener()
+        vuln_findings = advanced_web_checks.check_ssti_and_proto_pollution(
+            "https://example.com/render?vuln=1", opener, {}
+        )
+        self.assertEqual(len(vuln_findings), 1)
+        self.assertEqual(vuln_findings[0]["category"], "ssti")
+
+        safe_findings = advanced_web_checks.check_ssti_and_proto_pollution(
+            "https://example.com/render?safe=1", opener, {}
+        )
+        self.assertEqual(safe_findings, [])
+
+    def test_export_reports_parses_advanced_web_json(self) -> None:
+        import advanced_web_checks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results_dir = Path(tmp)
+            findings = [
+                {
+                    "category": "oauth_oidc",
+                    "severity": "high",
+                    "title": "OAuth/OIDC Open Redirect via redirect_uri",
+                    "target": "https://example.com/oauth/authorize",
+                    "detail": "Redirected to evil.parrot-canary.example",
+                },
+                {
+                    "category": "ssti",
+                    "severity": "high",
+                    "title": "Potential Server-Side Template Injection (SSTI)",
+                    "target": "https://example.com/render?name={{7*7}}",
+                    "detail": "Evaluated to 49",
+                },
+            ]
+            txt_path, json_path = advanced_web_checks.write_outputs(
+                "example.com", results_dir, findings
+            )
+            self.assertTrue(txt_path.is_file())
+            self.assertTrue(json_path.is_file())
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    self.EXPORT_SCRIPT,
+                    "--domain",
+                    "example.com",
+                    "--results-dir",
+                    str(results_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = json.loads((results_dir / "example.com-findings.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["summary"]["total_findings"], 2)
+            self.assertEqual(report["summary"]["by_severity"]["high"], 2)
+            self.assertEqual({f["tool"] for f in report["findings"]}, {"advanced_web_checks"})
+
+
+class TestNetworkEnum(unittest.TestCase):
+    """Tests for tools/network_enum.py."""
+
+    EXPORT_SCRIPT = str(REPO_ROOT / "tools" / "export_reports.py")
+
+    def test_port_parsing_nmap_and_naabu(self) -> None:
+        import network_enum
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results_dir = Path(tmp)
+            (results_dir / "example.com-tcp-scan.nmap").write_text(
+                "Nmap scan report for mail.example.com\n"
+                "25/tcp open smtp Postfix smtpd\n"
+                "445/tcp open microsoft-ds\n",
+                encoding="utf-8",
+            )
+            (results_dir / "example.com-udp-scan.nmap").write_text(
+                "Nmap scan report for ns1.example.com\n"
+                "161/udp open snmp\n",
+                encoding="utf-8",
+            )
+            (results_dir / "example.com-naabu.txt").write_text(
+                "ldap.example.com:389\n"
+                "mail.example.com:25\n",
+                encoding="utf-8",
+            )
+
+            services = network_enum.parse_open_services(results_dir, "example.com")
+            self.assertIn(("mail.example.com", 25, "tcp"), services)
+            self.assertIn(("mail.example.com", 445, "tcp"), services)
+            self.assertIn(("ns1.example.com", 161, "udp"), services)
+            self.assertIn(("ldap.example.com", 389, "tcp"), services)
+            self.assertEqual(services.count(("mail.example.com", 25, "tcp")), 1)
+
+    def test_local_mock_smtp_socket(self) -> None:
+        import network_enum
+
+        class _MockSMTPHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                self.request.sendall(b"220 mock.example.com ESMTP Postfix\r\n")
+                buf = b""
+                while True:
+                    chunk = self.request.recv(1024)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\r\n" in buf:
+                        line, buf = buf.split(b"\r\n", 1)
+                        cmd = line.decode("ascii", errors="replace").upper()
+                        if cmd.startswith("EHLO"):
+                            self.request.sendall(b"250-mock.example.com\r\n250 SIZE 10240000\r\n")
+                        elif cmd.startswith("VRFY"):
+                            self.request.sendall(b"250 2.1.5 postmaster@example.com\r\n")
+                        elif cmd.startswith("QUIT"):
+                            self.request.sendall(b"221 2.0.0 Bye\r\n")
+                            return
+
+        server = socketserver.TCPServer(("127.0.0.1", 0), _MockSMTPHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            findings = network_enum.probe_smtp("127.0.0.1", port, timeout=2.0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        titles = {f["title"] for f in findings}
+        self.assertIn("SMTP Service Banner", titles)
+        self.assertIn("SMTP VRFY Command Enabled", titles)
+
+    def test_snmp_packet_builder_and_parser(self) -> None:
+        import network_enum
+
+        req = network_enum.build_snmp_v1_get_request("public", request_id=42)
+        self.assertTrue(req.startswith(b"\x30"))
+        self.assertIn(b"public", req)
+        self.assertIn(b"\x06\x08\x2b\x06\x01\x02\x01\x01\x01\x00", req)
+
+        # Construct a valid SNMPv1 GetResponse for sysDescr.0 = "Linux mock-router"
+        sys_descr = b"Linux mock-router"
+        varbind = network_enum._ber_tlv(
+            0x30,
+            network_enum._ber_oid(network_enum.SYS_DESCR_OID)
+            + network_enum._ber_tlv(0x04, sys_descr),
+        )
+        vbl = network_enum._ber_tlv(0x30, varbind)
+        pdu = network_enum._ber_tlv(
+            0xA2,
+            network_enum._ber_int(42)
+            + network_enum._ber_int(0)
+            + network_enum._ber_int(0)
+            + vbl,
+        )
+        resp = network_enum._ber_tlv(
+            0x30,
+            network_enum._ber_int(0)
+            + network_enum._ber_tlv(0x04, b"public")
+            + pdu,
+        )
+
+        parsed = network_enum.parse_snmp_v1_get_response(resp)
+        self.assertEqual(parsed, ("public", "Linux mock-router"))
+
+    def test_export_reports_parses_net_services_json(self) -> None:
+        import network_enum
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results_dir = Path(tmp)
+            findings = [
+                {
+                    "category": "snmp",
+                    "severity": "medium",
+                    "title": "SNMPv1 Default Community String (public)",
+                    "target": "192.0.2.10:161/udp",
+                    "detail": "sysDescr.0=Linux mock-router",
+                },
+                {
+                    "category": "smtp",
+                    "severity": "low",
+                    "title": "SMTP VRFY Command Enabled",
+                    "target": "192.0.2.10:25/tcp",
+                    "detail": "VRFY postmaster returned: 250 2.1.5 ok",
+                },
+            ]
+            txt_path, json_path = network_enum.write_outputs(
+                "example.com", results_dir, findings
+            )
+            self.assertTrue(txt_path.is_file())
+            self.assertTrue(json_path.is_file())
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    self.EXPORT_SCRIPT,
+                    "--domain",
+                    "example.com",
+                    "--results-dir",
+                    str(results_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = json.loads((results_dir / "example.com-findings.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["summary"]["total_findings"], 2)
+            self.assertEqual(report["summary"]["by_severity"]["medium"], 1)
+            self.assertEqual(report["summary"]["by_severity"]["low"], 1)
+            self.assertEqual({f["tool"] for f in report["findings"]}, {"network_enum"})
+
+
 if __name__ == "__main__":
     unittest.main()

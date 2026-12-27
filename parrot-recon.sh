@@ -1053,6 +1053,35 @@ web_scan() {
         fi
     fi
 
+    if [ "$passive_mode" -eq 1 ]; then
+        info "Skipping advanced web checks & network enumeration (--passive)"
+        skipped_steps+=("Advanced web checks (passive mode)")
+        skipped_steps+=("Network enumeration (passive mode)")
+    else
+        if [ -f "$working_dir/tools/advanced_web_checks.py" ] && { [ -x "$python_bin" ] || require_tool python3 "Advanced web checks"; }; then
+            if ! should_skip_resume "Advanced web checks" "$results_dir/$domain-advanced-web.json"; then
+                declare -a adv_web_args=(--domain "$domain" --results-dir "$results_dir" --threads "$threads")
+                for hdr in "${http_headers[@]}"; do
+                    adv_web_args+=(-H "$hdr")
+                done
+                if [ -n "$proxy_url" ]; then
+                    adv_web_args+=(-x "$proxy_url")
+                fi
+                step "Running Advanced Web Checks"
+                run_step "Advanced web checks" "$python_bin" "$working_dir/tools/advanced_web_checks.py" "${adv_web_args[@]}" \
+                    && saved "Advanced Web Checks Results Saved To: $results_dir/$domain-advanced-web.txt" "$results_dir/$domain-advanced-web.txt"
+            fi
+        fi
+
+        if [ -f "$working_dir/tools/network_enum.py" ] && { [ -x "$python_bin" ] || require_tool python3 "Network enumeration"; }; then
+            if ! should_skip_resume "Network enumeration" "$results_dir/$domain-network-enum.json"; then
+                step "Running Network Enumeration"
+                run_step "Network enumeration" "$python_bin" "$working_dir/tools/network_enum.py" --domain "$domain" --results-dir "$results_dir" \
+                    && saved "Network Enumeration Results Saved To: $results_dir/$domain-network-enum.txt" "$results_dir/$domain-network-enum.txt"
+            fi
+        fi
+    fi
+
     if have gowitness && [ -s "$live_urls_file" ]; then
         local screenshots_dir="$results_dir/screenshots-$domain"
         if [ -n "$(ls -A "$screenshots_dir" 2>/dev/null)" ] && should_skip_resume "Visual screenshots (gowitness)" "$screenshots_dir"; then
@@ -1511,6 +1540,8 @@ while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:D:T:POrsuh" opt; do
             ;;
     esac
 done
+
+export PASSIVE_ONLY="$passive_mode"
 
 # Validate required arguments
 if { [ -z "$domain" ] && [ -z "$target_list" ]; } || [ -z "$type" ]; then
