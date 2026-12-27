@@ -201,7 +201,7 @@ is_go_tool_installed() {
 install_go_tools() {
   local specs=(
     "subfinder|github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest"
-    "subzy|github.com/lukasikic/subzy@latest"
+    "subzy|github.com/PentestPad/subzy@latest"
     "nuclei|github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"
     "dnsx|github.com/projectdiscovery/dnsx/cmd/dnsx@latest"
     "alterx|github.com/projectdiscovery/alterx/cmd/alterx@latest"
@@ -211,7 +211,6 @@ install_go_tools() {
     "asnmap|github.com/projectdiscovery/asnmap/cmd/asnmap@latest"
     "mapcidr|github.com/projectdiscovery/mapcidr/cmd/mapcidr@latest"
     "gau|github.com/lc/gau/v2/cmd/gau@latest"
-    "trufflehog|github.com/trufflesecurity/trufflehog/v3@latest"
     "gowitness|github.com/sensepost/gowitness@latest"
   )
 
@@ -374,6 +373,50 @@ install_requirements_if_missing() {
   fi
 }
 
+install_trufflehog_if_missing() {
+  if is_go_tool_installed "trufflehog"; then
+    record_already "go:trufflehog"
+    return 0
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    record_installed "go:trufflehog"
+    return 0
+  fi
+
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  if git clone --depth 1 https://github.com/trufflesecurity/trufflehog.git "$tmp_dir/trufflehog" \
+    && (cd "$tmp_dir/trufflehog" && go build -o /usr/local/bin/trufflehog .); then
+    record_installed "go:trufflehog"
+  else
+    record_failed "go:trufflehog"
+  fi
+  rm -rf "$tmp_dir"
+}
+
+install_cloud_enum_if_missing() {
+  clone_or_check_repo "cloud_enum" "https://github.com/initstring/cloud_enum.git" "$tools_dir/cloud_enum"
+  install_requirements_if_missing "cloud_enum" "$tools_dir/cloud_enum/requirements.txt"
+
+  if command -v cloud_enum >/dev/null 2>&1 || [ -x /usr/local/bin/cloud_enum ]; then
+    record_already "tool:cloud_enum"
+    return 0
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    record_installed "tool:cloud_enum"
+    return 0
+  fi
+
+  if printf '#!/bin/bash\nexec "%s/.venv/bin/python" "%s/cloud_enum/cloud_enum.py" "$@"\n' "$tools_dir" "$tools_dir" > /usr/local/bin/cloud_enum \
+    && chmod 0755 /usr/local/bin/cloud_enum; then
+    record_installed "tool:cloud_enum"
+  else
+    record_failed "tool:cloud_enum"
+  fi
+}
+
 install_headi_if_missing() {
   if command -v headi >/dev/null 2>&1 || [ -x /bin/headi ] || [ -x /usr/local/bin/headi ]; then
     record_already "tool:headi"
@@ -497,6 +540,7 @@ esac
 
 echo "$red[+] Installing Golang Tools For Parrot-Recon$white"
 install_go_tools
+install_trufflehog_if_missing
 
 echo "$red[+] Checking/Cloning Git Repos For Parrot-Recon$white"
 clone_or_check_repo "CMSmap"    "https://github.com/Dionach/CMSmap"        "$tools_dir/CMSmap"
@@ -508,9 +552,9 @@ clone_or_check_repo "jwt_tool"  "https://github.com/ticarpi/jwt_tool.git"  "$too
 
 echo "$red[+] Setting up Python venv at $tools_dir/.venv$white"
 ensure_python_venv
-install_pip_pkg_if_missing "cloud_enum" "cloud_enum"
 
 echo "$red[+] Checking/Installing Python & Custom Tools$white"
+install_cloud_enum_if_missing
 install_pip_pkg_if_missing "cmsmap" "$tools_dir/CMSmap"
 install_headi_if_missing
 install_injectus_if_missing
