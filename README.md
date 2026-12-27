@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="parrot-recon.png" alt="Parrot Recon — Automated Reconnaissance & Attack Surface Enumeration" width="380" />
-</p>
-
 <h1 align="center">Parrot Recon</h1>
 
 <p align="center">
