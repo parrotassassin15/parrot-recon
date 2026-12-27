@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/demo-lorikeet.gif" alt="Parrot Recon terminal demo running a full WEB reconnaissance pipeline on lorikeetsecurity.com" width="820" />
+  <img src="docs/demo-usage.gif" alt="Parrot Recon CLI banner, scan types, flags, and environment variables" width="820" />
 </p>
 
 > [!WARNING]
