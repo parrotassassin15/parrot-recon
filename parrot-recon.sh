@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 
+# Ensure Go binaries installed in /usr/local/bin or ~/go/bin are on PATH even under sudo
+export PATH="/usr/local/bin:/root/go/bin:${HOME:-/root}/go/bin:$PATH"
+if [ -n "${SUDO_USER:-}" ]; then
+    sudo_home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)
+    [ -n "$sudo_home" ] && export PATH="$sudo_home/go/bin:$PATH"
+fi
+
 # WARNING! This tool is incredibly invasive and will make a lot of noise on a network. It
 # is designed for bug bounties, not pentests involving a blue team. Please be careful when
 # using this tool. DISCLAIMER: I WILL NOT BE HELD RESPONSIBLE FOR ANY ILLEGAL ACTIVITY
@@ -783,6 +790,7 @@ web_scan() {
             rm -f "$results_dir/cmsenum-$target_slug.txt"
             cmsmap_args=(-s)
             [ "${CMSMAP_FULL:-0}" = "1" ] && cmsmap_args=(-F -s)
+            [ -d /usr/share/exploitdb ] || cmsmap_args+=(--noedb)
             run_step "cmsmap" cmsmap "${cmsmap_args[@]}" "$target" -o "$results_dir/cmsenum-$target_slug.txt" \
                 && saved "CMS Enumeration Saved To: $results_dir/cmsenum-$target_slug.txt" "$results_dir/cmsenum-$target_slug.txt"
         fi

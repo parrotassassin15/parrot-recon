@@ -47,6 +47,7 @@ echo "$red[+] installing Apt Packages For Parrot-Recon$white"
 apt-get install -y nmap hydra nikto amass dirsearch ffuf sslyze sublist3r wpscan wafw00f libxml-writer-perl golang-go lynx git curl dnsutils libpcap-dev seclists python3-venv python3-pip
 
 echo "$red[+] Installing Golang Tools For Parrot-Recon$white"
+go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
 go install -v github.com/lukasikic/subzy@latest
 go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
 go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@latest
@@ -59,6 +60,12 @@ go install -v github.com/projectdiscovery/mapcidr/cmd/mapcidr@latest
 go install -v github.com/lc/gau/v2/cmd/gau@latest
 go install -v github.com/trufflesecurity/trufflehog/v3@latest
 go install -v github.com/sensepost/gowitness@latest
+
+# Copy Go binaries to /usr/local/bin so they work under sudo and override Python /usr/bin/httpx
+go_bin_dir="$(go env GOPATH)/bin"
+if [ -d "$go_bin_dir" ]; then
+    install -m 0755 "$go_bin_dir/"* /usr/local/bin/
+fi
 
 # tools/ already ships its own go.mod - fetch its deps from inside it.
 # ('go mod tidy' before 'go mod init' could never work, and running either from
