@@ -113,7 +113,8 @@ sudo ./parrot-recon.sh -d <domain> -t <WEB|API|ALL> [options]
 
 | Flag | Description | Default |
 | :--- | :--- | :--- |
-| `-d` | Target domain (valid hostname). **Required.** | — |
+| `-d` | Target domain (valid hostname). Required unless `-l` is given. | — |
+| `-l` | Target list file (one domain per line). | — |
 | `-t` | Scan type: `WEB`, `API`, or `ALL` (case-insensitive). **Required.** | — |
 | `-w` | Wordlist path for content discovery (`ffuf` / `dirsearch`). | — |
 | `-c` | API collection file (`.json` Postman or `.yaml`/`.yml` OpenAPI). **Required for `API`.** | — |
@@ -125,6 +126,7 @@ sudo ./parrot-recon.sh -d <domain> -t <WEB|API|ALL> [options]
 | `-e` | Out-of-scope exclusion file (domains/hosts/IPs). | — |
 | `-H` | Custom HTTP header (repeatable) for `httpx`/`katana`/`nuclei`/`ffuf`. | — |
 | `-x` | HTTP/SOCKS5 proxy URL for web scanners. | — |
+| `-R`, `-rl` | Global rate limit (requests/sec for `naabu`/`httpx`/`katana`/`nuclei`/`ffuf`). | — |
 | `-r` | Resume mode (skip steps with existing non-empty output). | Off |
 | `-h` | Show help and exit. | — |
 
@@ -225,7 +227,7 @@ Tracked in [GitHub Issues](https://github.com/parrotassassin15/parrot-recon/issu
 ### Phase 3: Scale, CI/CD & Continuous Recon ([#4](https://github.com/parrotassassin15/parrot-recon/issues/4), [#5](https://github.com/parrotassassin15/parrot-recon/issues/5))
 - [x] **Scope, resume & CI/CD output**: Out-of-scope exclusions (`-e`), `--resume` (`-r`) checkpointing, and **JSON / SARIF v2.1.0** (`<domain>-findings.{json,sarif}`).
 - [x] **Containerization & CI**: Official `Dockerfile` and GitHub Actions CI (`bash -n`, `shellcheck`, `py_compile`, `go vet`).
-- [ ] **Multi-target & rate-limiting**: Multi-target list (`-l`), global rate limit (`-rl`), and rootless mode (root only for raw-socket Nmap steps).
+- [x] **Multi-target, rate-limiting & rootless mode**: Multi-target list (`-l`), global rate limit (`-R`/`-rl`), and rootless execution (TCP connect fallback when non-root; UDP `-u` requires root).
 - [ ] **Continuous Recon & Diff Engine**: Historical scan comparison alerting on newly opened ports or subdomains, backed by SQLite / PostgreSQL.
 
 ---

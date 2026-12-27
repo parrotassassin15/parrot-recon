@@ -47,6 +47,8 @@ enable_udp=0
 mail_recipient=""
 api_collection=""
 domain=""
+target_list=""
+rate_limit=""
 type=""
 wordlist=""
 exclude_file=""
@@ -179,7 +181,7 @@ run_sslyze() {
 # Usage function
 usage() {
     format_newline
-    echo "${green}Usage:${reset} $0 -d <domain> -t <scan-type> [options]"
+    echo "${green}Usage:${reset} $0 (-d <domain> | -l <targets.txt>) -t <scan-type> [options]"
     format_newline
     echo "Scan Types:"
     echo "  ${red}API${reset} - Enumerates an API and finds common misconfigurations (requires -c)"
@@ -187,18 +189,20 @@ usage() {
     echo "  ${red}ALL${reset} - Performs both API and Web enumeration"
     format_newline
     echo "Options:"
-    echo "  -d <domain>      Target domain (required)"
+    echo "  -d <domain>      Target domain (required unless -l is provided)"
+    echo "  -l <file>        File containing target domains (one per line)"
     echo "  -t <type>        Scan type: API | WEB | ALL (required, case insensitive)"
     echo "  -w <wordlist>    Wordlist for content discovery (optional, WEB/ALL)"
     echo "  -c <collection>  API collection file: .json (Postman) or .yaml/.yml (OpenAPI) - required for API"
-    echo "  -m <email>       Recipient email for completion notification via Mailgun"
+    echo "  -m <email>       Recipient email for SMTP completion notification"
     echo "  -s               Launch local Results Web Server & WebDAV Explorer upon completion"
     echo "  -p <port>        Port for Results Web Server (default: 8098)"
-    echo "  -u               Enable Nmap UDP port scan (scans top 100 ports)"
+    echo "  -u               Enable Nmap UDP port scan (top 100 ports; requires root)"
     echo "  -o <dir>         Custom output directory (default: results/)"
     echo "  -e <file>        Exclude file of out-of-scope domains, hosts, or IPs"
     echo "  -H <header>      Custom HTTP header (repeatable; passed to httpx/katana/nuclei/ffuf)"
     echo "  -x <proxy_url>   HTTP/SOCKS5 proxy URL (passed to httpx/katana/nuclei/ffuf)"
+    echo "  -R, -rl <n>      Global rate limit (requests/sec for naabu/httpx/katana/nuclei/ffuf)"
     echo "  -r               Resume mode (skip steps with non-empty output in results dir)"
     echo "  -h               Show this help menu"
     format_newline
@@ -379,6 +383,10 @@ web_scan() {
         pd_http_args+=(-proxy "$proxy_url")
         ffuf_http_args+=(-x "$proxy_url")
     fi
+    if [ -n "$rate_limit" ]; then
+        pd_http_args+=(-rl "$rate_limit")
+        ffuf_http_args+=(-rate "$rate_limit")
+    fi
 
     if require_tool go "Go SQL error probe"; then
         if ! should_skip_resume "SQL error probe" "$results_dir/$domain-sqlerror-probe.txt"; then
@@ -399,7 +407,10 @@ web_scan() {
     if require_tool naabu "Fast port sweep (naabu)"; then
         if ! should_skip_resume "naabu port sweep" "$results_dir/$domain-naabu.txt"; then
             step "Starting Fast Port Sweep (naabu)"
-            run_step "naabu" naabu -host "$domain" -top-ports 1000 -silent -o "$results_dir/$domain-naabu.txt" \
+            local -a naabu_args=(-host "$domain" -top-ports 1000 -silent -o "$results_dir/$domain-naabu.txt")
+            [ "$(id -u)" -ne 0 ] && naabu_args+=(-scan-type c)
+            [ -n "$rate_limit" ] && naabu_args+=(-rate "$rate_limit")
+            run_step "naabu" naabu "${naabu_args[@]}" \
                 && saved "Naabu Port Sweep Saved To: $results_dir/$domain-naabu.txt" "$results_dir/$domain-naabu.txt"
         fi
         if [ -s "$results_dir/$domain-naabu.txt" ]; then
@@ -413,14 +424,19 @@ web_scan() {
             step "Starting Nmap TCP Scan"
             local -a nmap_port_args=()
             [ -n "$naabu_ports" ] && nmap_port_args=(-p "$naabu_ports")
+            local -a nmap_scan_args=(-sV -sC)
+            [ "$(id -u)" -ne 0 ] && nmap_scan_args=(-sT -sV -sC)
             run_step "Nmap TCP scan" \
-                nmap -sV -sC "${nmap_port_args[@]}" "$domain" -oA "$results_dir/$domain-tcp-scan" --open \
+                nmap "${nmap_scan_args[@]}" "${nmap_port_args[@]}" "$domain" -oA "$results_dir/$domain-tcp-scan" --open \
                 && ok "Nmap TCP Scan Saved To: $results_dir/$domain-tcp-scan.*"
         fi
     fi
 
     if [ "$enable_udp" -eq 1 ]; then
-        if require_tool nmap "Nmap UDP scan"; then
+        if [ "$(id -u)" -ne 0 ]; then
+            warn "Skipping Nmap UDP scan (-u): raw UDP sockets require root privileges"
+            skipped_steps+=("Nmap UDP scan (requires root)")
+        elif require_tool nmap "Nmap UDP scan"; then
             if ! should_skip_resume "Nmap UDP scan" "$results_dir/$domain-udp-scan.nmap"; then
                 step "Starting Nmap UDP Scan (Top 100 Ports)"
                 run_step "Nmap UDP scan" \
@@ -887,10 +903,24 @@ fix_permissions() {
 # Entry point
 # ---------------------------------------------------------------------------
 
-while getopts ":d:t:w:c:m:p:o:e:H:x:rsuh" opt; do
+# Normalize -rl / --rate-limit / --resume before getopts
+normalized_args=()
+for arg in "$@"; do
+    case "$arg" in
+        -rl|--rate-limit) normalized_args+=("-R") ;;
+        --resume)         normalized_args+=("-r") ;;
+        *)                normalized_args+=("$arg") ;;
+    esac
+done
+set -- "${normalized_args[@]}"
+
+while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:rsuh" opt; do
     case ${opt} in
         d )
             domain=${OPTARG}
+            ;;
+        l )
+            target_list=${OPTARG}
             ;;
         t )
             type=${OPTARG}
@@ -925,6 +955,9 @@ while getopts ":d:t:w:c:m:p:o:e:H:x:rsuh" opt; do
         x )
             proxy_url=${OPTARG}
             ;;
+        R )
+            rate_limit=${OPTARG}
+            ;;
         r )
             resume_mode=1
             ;;
@@ -943,14 +976,46 @@ while getopts ":d:t:w:c:m:p:o:e:H:x:rsuh" opt; do
 done
 
 # Validate required arguments
-if [ -z "$domain" ] || [ -z "$type" ]; then
-    echo "${red}Domain and type are required.${reset}"
+if { [ -z "$domain" ] && [ -z "$target_list" ]; } || [ -z "$type" ]; then
+    echo "${red}Either -d <domain> or -l <targets.txt>, plus -t <type>, are required.${reset}"
     usage
+fi
+
+if [ -n "$rate_limit" ] && ! [[ "$rate_limit" =~ ^[1-9][0-9]*$ ]]; then
+    echo "${red}Invalid rate limit (-R/-rl): '$rate_limit' (must be a positive integer).${reset}"
+    exit 1
 fi
 
 if [ -n "$exclude_file" ] && [ ! -f "$exclude_file" ]; then
     echo "${red}Exclude file not found: $exclude_file${reset}"
     exit 1
+fi
+
+if [ -n "$target_list" ]; then
+    if [ ! -f "$target_list" ]; then
+        echo "${red}Target list file not found: $target_list${reset}"
+        exit 1
+    fi
+    list_rc=0
+    while IFS= read -r raw_target || [ -n "$raw_target" ]; do
+        t_dom=$(echo "$raw_target" | sed 's/\r$//; s/^[[:space:]]*//; s/[[:space:]]*$//')
+        [[ -z "$t_dom" || "$t_dom" == \#* ]] && continue
+        child_args=(-d "$t_dom" -t "$type" -o "$results_dir")
+        [ -n "$wordlist" ] && child_args+=(-w "$wordlist")
+        [ -n "$api_collection" ] && child_args+=(-c "$api_collection")
+        [ -n "$mail_recipient" ] && child_args+=(-m "$mail_recipient")
+        [ "$enable_udp" -eq 1 ] && child_args+=(-u)
+        [ -n "$exclude_file" ] && child_args+=(-e "$exclude_file")
+        [ -n "$proxy_url" ] && child_args+=(-x "$proxy_url")
+        [ -n "$rate_limit" ] && child_args+=(-R "$rate_limit")
+        [ "$resume_mode" -eq 1 ] && child_args+=(-r)
+        for h in "${http_headers[@]}"; do child_args+=(-H "$h"); done
+        "$0" "${child_args[@]}" || list_rc=1
+    done < "$target_list"
+    if [ "$enable_server" -eq 1 ]; then
+        start_results_server
+    fi
+    exit "$list_rc"
 fi
 
 # Sanitize domain format (prevent metacharacter injections)
@@ -974,10 +1039,8 @@ if [ "$type" = "API" ] && [ -z "$api_collection" ]; then
     usage
 fi
 
-# Check for root privileges
 if [ "$(id -u)" -ne 0 ]; then
-    echo "${red}[!] This script must be run as root.${reset}"
-    exit 1
+    info "Running in rootless mode (TCP connect scans; UDP -u requires root)."
 fi
 
 # Environment setup
