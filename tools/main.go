@@ -2,288 +2,317 @@ package main
 
 import (
 	"bufio"
-	"bytes"
+	"crypto/tls"
 	"flag"
 	"fmt"
-	"io/ioutil"
-	"log"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"regexp"
-	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
-
-	"github.com/bndr/gotabulate"
 )
 
-var (
-	flagHelp   = flag.Bool("h", false, `Print the help menu and exit`)
-	flagList   = flag.String("l", "", `Use a list for SQL Testing`)
-	flagTor    = flag.String("p", "", `Use tor proxies to connect to host`)
-	flagTarget = flag.String("t", "", `target URL`)
-)
+type headerList []string
 
-var Proxy string = "socks5://127.0.0.1:9050"
+func (h *headerList) String() string {
+	return strings.Join(*h, ", ")
+}
 
-func online() {
-	response, err := http.Get("https://www.google.com")
-	ch(err)
-	if response.StatusCode != 200 {
-		fmt.Println("\033[31m[-] You seem to not be online.....")
-		fmt.Println("\033[31m[-] Exiting.....")
-		os.Exit(0)
-	} else {
-		fmt.Println("[*] Online test passed.....")
+func (h *headerList) Set(value string) error {
+	*h = append(*h, value)
+	return nil
+}
+
+type dbSignature struct {
+	Name string
+	Re   *regexp.Regexp
+}
+
+var dbSignatures = []dbSignature{
+	{Name: "MySQL syntax error", Re: regexp.MustCompile(`You have an error in your SQL syntax`)},
+	{Name: "SQLSTATE error", Re: regexp.MustCompile(`SQLSTATE\[`)},
+	{Name: "Oracle ORA error", Re: regexp.MustCompile(`ORA-[0-9]{4,5}`)},
+	{Name: "PostgreSQL error", Re: regexp.MustCompile(`PostgreSQL.*ERROR`)},
+	{Name: "SQLite3 exception", Re: regexp.MustCompile(`SQLite3::SQLException`)},
+	{Name: "MSSQL unclosed quote", Re: regexp.MustCompile(`Unclosed quotation mark after the character string`)},
+	{Name: "Microsoft OLE DB error", Re: regexp.MustCompile(`Microsoft OLE DB Provider`)},
+}
+
+var payloads = []string{`'`, `"`}
+
+type httpHeader struct {
+	Key   string
+	Value string
+}
+
+func parseHeaders(rawHeaders []string) []httpHeader {
+	var parsed []httpHeader
+	if envHeaders := strings.TrimSpace(os.Getenv("RECON_HEADERS")); envHeaders != "" {
+		for _, part := range strings.FieldsFunc(envHeaders, func(r rune) bool {
+			return r == '\n' || r == ';'
+		}) {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				rawHeaders = append(rawHeaders, part)
+			}
+		}
+	}
+	for _, raw := range rawHeaders {
+		idx := strings.IndexByte(raw, ':')
+		if idx <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(raw[:idx])
+		v := strings.TrimSpace(raw[idx+1:])
+		if k != "" {
+			parsed = append(parsed, httpHeader{Key: k, Value: v})
+		}
+	}
+	return parsed
+}
+
+func applyHeaders(req *http.Request, headers []httpHeader) {
+	hasUA := false
+	for _, h := range headers {
+		req.Header.Set(h.Key, h.Value)
+		if strings.EqualFold(h.Key, "User-Agent") {
+			hasUA = true
+		}
+	}
+	if !hasUA {
+		req.Header.Set("User-Agent", "parrot-recon-sqlprobe/1.0")
 	}
 }
 
-//
-//
-//
-//
-func tabletest() {
-	row_1 := []interface{}{"john", 20, "ready"}
-
-	// Create an object from 2D interface array
-	t := gotabulate.Create([][]interface{}{row_1})
-
-	// Set the Headers (optional)
-	t.SetHeaders([]string{*flagTarget})
-	t.SetEmptyString("None")
-	t.SetAlign("center")
-	fmt.Println(t.Render("grid"))
-}
-
-func listed() {
-	flag.Parse()
-	//
-	//
-	//
-	f, err := os.Open(*flagList)
+func doRequest(client *http.Client, method, targetURL, body string, headers []httpHeader) (string, error) {
+	var bodyReader io.Reader
+	if body != "" {
+		bodyReader = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, targetURL, bodyReader)
 	if err != nil {
-		fmt.Println("[-] Sorry could not parse the list -> ", *flagList)
+		return "", err
 	}
-	defer f.Close()
-	scan := bufio.NewScanner(f)
-	//
-	for scan.Scan() {
-		jector := []string{
-			scan.Text(),
+	applyHeaders(req, headers)
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	// Cap read at 2 MiB to avoid memory spikes on large responses.
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func matchSignatures(body string) map[string]bool {
+	matches := make(map[string]bool)
+	for _, sig := range dbSignatures {
+		if sig.Re.MatchString(body) {
+			matches[sig.Name] = true
 		}
-		errors := []string{
-			"SQL",
-			"MySQL",
-			"ORA-",
-			"syntax", // better verticle
+	}
+	return matches
+}
+
+func probeURL(client *http.Client, rawURL string, headers []httpHeader, outMu *sync.Mutex, findings *int64) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return
+	}
+
+	query := parsed.Query()
+	if len(query) > 0 {
+		baselineBody, err := doRequest(client, http.MethodGet, rawURL, "", headers)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[-] Baseline GET failed for %s: %v\n", rawURL, err)
+			return
 		}
+		baselineMatches := matchSignatures(baselineBody)
 
-		errRegexes := []*regexp.Regexp{}
-		for _, e := range errors {
-			re := regexp.MustCompile(fmt.Sprintf(".*%s.*", e))
-			errRegexes = append(errRegexes, re)
+		keys := make([]string, 0, len(query))
+		for k := range query {
+			keys = append(keys, k)
 		}
+		sort.Strings(keys)
 
-		for _, payload := range jector {
+		for _, param := range keys {
+			origVal := query.Get(param)
+			for _, payload := range payloads {
+				uCopy := *parsed
+				qCopy := uCopy.Query()
+				qCopy.Set(param, origVal+payload)
+				uCopy.RawQuery = qCopy.Encode()
+				testURL := uCopy.String()
 
-			client := new(http.Client)
-			body := []byte(fmt.Sprintf("username=%s&password=p", payload))
-
-			req, err := http.NewRequest(
-				"POST",
-				*flagTarget,
-				bytes.NewReader(body),
-			)
-
-			if err != nil {
-				log.Fatalf("\033[31m\t[!] Unable to generate request: %s\n", err)
-			}
-
-			req.Header.Add("Content-Type", "application/x-www-form-urlencoded")
-			resp, err := client.Do(req)
-			if err != nil {
-				log.Fatalf("[!] Unable to process response: %s\n", err)
-			}
-
-			body, err = ioutil.ReadAll(resp.Body)
-			if err != nil {
-				log.Fatalf("[!] Unable to read response body: %s\n", err)
-			}
-
-			resp.Body.Close() // close response
-
-			for idx, re := range errRegexes {
-				if re.MatchString(string(body)) {
-					stringerror := "Server is vulnerable"
-					errormsg := "An error | detected vulnerability"
-					//				fmt.Printf("[+] SQL Error found [Server->%s] for payload: %s\n", errors[idx], payload)
-					row_1 := []interface{}{errors[idx], payload}
-					row_2 := []interface{}{errormsg}
-					t := gotabulate.Create([][]interface{}{row_1, row_2})
-					t.SetHeaders([]string{*flagTarget, stringerror})
-					t.SetAlign("center")
-					fmt.Println("\033[37m", t.Render("grid"))
-					break
-					//fmt.Printf("[+] SQL Error found [Server->%s] for payload: %s\n", errors[idx], payload)
-					//break
+				body, err := doRequest(client, http.MethodGet, testURL, "", headers)
+				if err != nil {
+					continue
+				}
+				for _, sig := range dbSignatures {
+					if sig.Re.MatchString(body) && !baselineMatches[sig.Name] {
+						atomic.AddInt64(findings, 1)
+						outMu.Lock()
+						fmt.Printf("[+] SQL Error (%s) | param=%s | payload=%s | url=%s\n", sig.Name, param, payload, testURL)
+						outMu.Unlock()
+						break
+					}
 				}
 			}
 		}
+		return
 	}
 
-}
-
-func torhandel(err error) {
+	// No query parameters: test baseline vs injected POST on username parameter.
+	baselineForm := url.Values{"username": {"baseline"}, "password": {"p"}}.Encode()
+	baselineBody, err := doRequest(client, http.MethodPost, rawURL, baselineForm, headers)
 	if err != nil {
-		fmt.Println("Error recived within this block | parsing -> ", Proxy)
-		log.Fatal(err)
+		fmt.Fprintf(os.Stderr, "[-] Baseline POST failed for %s: %v\n", rawURL, err)
+		return
 	}
-}
+	baselineMatches := matchSignatures(baselineBody)
 
-func testproxy() {
-	torProxyUrl, err := url.Parse(Proxy)
-
-	if err != nil {
-		fmt.Println("[-] Error when running proxy, is tor offline? or not being uses")
-		os.Exit(0)
-	}
-
-	torTransport := &http.Transport{Proxy: http.ProxyURL(torProxyUrl)}
-	client := &http.Client{Transport: torTransport, Timeout: time.Second * 5}
-	resp, err := client.Get("https://www.google.com")
-
-	if err != nil {
-		fmt.Println("[-] Error when attempting connection using socket -> ", Proxy)
-		fmt.Println("[-] Attempted to grab or make a GET request to server => https://www.google.com")
-		log.Fatal(err)
-	}
-	defer resp.Body.Close()
-}
-
-func maintor() {
-	flag.Parse()
-	testproxy()
-	torProxyUrl, err := url.Parse(Proxy)
-	torhandel(err)
-	torTransport := &http.Transport{Proxy: http.ProxyURL(torProxyUrl)}
-	client := &http.Client{Transport: torTransport, Timeout: time.Second * 5}
-	resp, err := client.Get(*flagTarget)
-	ch(err)
-	defer resp.Body.Close()
-	fmt.Println("[*] Used Sock  : ", Proxy)
-	fmt.Println("[*] Status Code: ", resp.StatusCode)
-}
-
-func ch(err error) {
-	if err != nil {
-		log.Fatal(err)
-	}
-}
-
-func clear() {
-	if runtime.GOOS == "windows" {
-		cls, err := exec.Command("cls").Output()
+	for _, payload := range payloads {
+		form := url.Values{"username": {payload}, "password": {"p"}}.Encode()
+		body, err := doRequest(client, http.MethodPost, rawURL, form, headers)
 		if err != nil {
-			log.Fatal(err)
+			continue
 		}
-		output := string(cls[:])
-		fmt.Println(output)
-	}
-	if runtime.GOOS == "linux" {
-		clear, err := exec.Command("clear").Output()
-		ch(err)
-		output := string(clear[:])
-		fmt.Println(output)
-	}
-}
-
-func main() {
-	flag.Parse()
-	online()
-	if *flagHelp {
-		fmt.Println("\033[32m[*] Usage    -> go run main.go -t <target> ")
-		fmt.Println("\033[32m[X] Extra    -> -p true|false <tor> -l <injection-list>")
-		fmt.Println("\033[32m[X] Advances -> go run main.go -t <target> -p -l <main.txt> | note it must be a main.txt")
-		fmt.Println("---------------------------------------------------------------------------")
-		flag.PrintDefaults()
-	}
-	if *flagTor == "true" {
-		testproxy()
-		maintor()
-	}
-	if *flagTor == "false" {
-		fmt.Println("[*] Not using tor sockets")
-	}
-	if *flagList == "main.txt" {
-		listed()
-		os.Exit(1)
-	}
-	if *flagTarget == "true" {
-		fmt.Println("[-] Please input a url")
-		fmt.Println("[-] go run main.go -t http://testphp.vulnweb.com/listproducts.php?cat=1")
-		os.Exit(1)
-	}
-	injections := []string{
-		"baseline",
-		")",
-		"(",
-		"\"",
-		"'",
-	}
-	errors := []string{
-		"SQL",
-		"MySQL",
-		"ORA-",
-		"syntax",
-	}
-
-	errRegexes := []*regexp.Regexp{}
-	for _, e := range errors {
-		re := regexp.MustCompile(fmt.Sprintf(".*%s.*", e))
-		errRegexes = append(errRegexes, re)
-	}
-
-	for _, payload := range injections {
-		client := new(http.Client)
-		body := []byte(fmt.Sprintf("username=%s&password=p", payload))
-
-		res, err := http.NewRequest(
-			"POST",
-			*flagTarget,
-			bytes.NewReader(body),
-		)
-
-		if err != nil {
-			log.Fatalf("\033[31m\t[X] Unable to Create request -> %s\n", err)
-		}
-
-		res.Header.Add("Content-Type", "application/x-www-form-urlencoded")
-		resp, err := client.Do(res)
-		if err != nil {
-			log.Fatalf("\033[31m[X] Unable to process response: %s\n", err)
-		}
-
-		body, err = ioutil.ReadAll(resp.Body)
-		if err != nil {
-			log.Fatalf("\033[31m[X] Unable to read response body: %s\n", err)
-		}
-
-		resp.Body.Close() // close response
-
-		for idx, re := range errRegexes {
-			if re.MatchString(string(body)) {
-				stringerror := "Server is vulnerable"
-				errormsg := "An error | detected vulnerability"
-				//				fmt.Printf("[+] SQL Error found [Server->%s] for payload: %s\n", errors[idx], payload)
-				row_1 := []interface{}{errors[idx], payload}
-				row_2 := []interface{}{errormsg}
-				t := gotabulate.Create([][]interface{}{row_1, row_2})
-				t.SetHeaders([]string{*flagTarget, stringerror})
-				t.SetAlign("center")
-				fmt.Println("\033[37m", t.Render("grid"))
+		for _, sig := range dbSignatures {
+			if sig.Re.MatchString(body) && !baselineMatches[sig.Name] {
+				atomic.AddInt64(findings, 1)
+				outMu.Lock()
+				fmt.Printf("[+] SQL Error (%s) | param=username (POST) | payload=%s | url=%s\n", sig.Name, payload, rawURL)
+				outMu.Unlock()
 				break
 			}
 		}
 	}
+}
+
+func loadURLs(listPath, singleTarget string) ([]string, error) {
+	seen := make(map[string]struct{})
+	var urls []string
+
+	if listPath != "" {
+		f, err := os.Open(listPath)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+
+		scanner := bufio.NewScanner(f)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if _, ok := seen[line]; !ok {
+				seen[line] = struct{}{}
+				urls = append(urls, line)
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			return nil, err
+		}
+		return urls, nil
+	}
+
+	if singleTarget != "" {
+		urls = append(urls, strings.TrimSpace(singleTarget))
+	}
+	return urls, nil
+}
+
+func printUsage() {
+	fmt.Println("Usage: sqlprobe (-t <url> | -l <urls_file>) [options]")
+	fmt.Println("Options:")
+	flag.PrintDefaults()
+}
+
+func main() {
+	var (
+		flagHelp    = flag.Bool("h", false, "Print usage and exit")
+		flagTarget  = flag.String("t", "", "Target URL to probe")
+		flagList    = flag.String("l", "", "File containing target URLs (one per line)")
+		flagThreads = flag.Int("T", 5, "Number of concurrent worker threads")
+		flagTimeout = flag.Int("timeout", 5, "HTTP request timeout in seconds")
+		flagHeaders headerList
+	)
+	flag.Var(&flagHeaders, "H", "Custom HTTP header (repeatable, e.g. -H 'Authorization: Bearer ...')")
+	flag.Usage = printUsage
+	flag.Parse()
+
+	if *flagHelp {
+		printUsage()
+		os.Exit(0)
+	}
+
+	if *flagList == "" && *flagTarget == "" {
+		fmt.Fprintln(os.Stderr, "[-] Error: provide -t <url> or -l <urls_file>")
+		printUsage()
+		os.Exit(1)
+	}
+
+	threads := *flagThreads
+	if threads < 1 {
+		threads = 1
+	}
+	timeoutSec := *flagTimeout
+	if timeoutSec < 1 {
+		timeoutSec = 5
+	}
+
+	urls, err := loadURLs(*flagList, *flagTarget)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[-] Error reading URLs: %v\n", err)
+		os.Exit(1)
+	}
+	if len(urls) == 0 {
+		fmt.Println("[*] No URLs to probe.")
+		return
+	}
+
+	headers := parseHeaders(flagHeaders)
+	client := &http.Client{
+		Timeout: time.Duration(timeoutSec) * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+
+	fmt.Printf("[*] Probing %d URL(s) with %d thread(s) (timeout=%ds)\n", len(urls), threads, timeoutSec)
+
+	jobs := make(chan string)
+	var wg sync.WaitGroup
+	var outMu sync.Mutex
+	var findings int64
+
+	for i := 0; i < threads; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for u := range jobs {
+				probeURL(client, u, headers, &outMu, &findings)
+			}
+		}()
+	}
+
+	for _, u := range urls {
+		jobs <- u
+	}
+	close(jobs)
+	wg.Wait()
+
+	fmt.Printf("[*] SQL error probe complete: %d potential finding(s)\n", atomic.LoadInt64(&findings))
 }

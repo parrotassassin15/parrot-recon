@@ -1,0 +1,8 @@
+results/
+.git/
+__pycache__/
+*.pyc
+.venv/
+tools/.venv/
+.env
+parrot-recon.cfg

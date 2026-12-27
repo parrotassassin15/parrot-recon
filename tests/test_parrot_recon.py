@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+import urllib.error
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -612,6 +613,219 @@ class TestSecretsAndApi(unittest.TestCase):
 
             sarif = json.loads((results_dir / "example.com-findings.sarif").read_text(encoding="utf-8"))
             self.assertEqual(len(sarif["runs"][0]["results"]), 3)
+
+
+class TestHacktricksChecks(unittest.TestCase):
+    """Tests for tools/hacktricks_checks.py and export_reports integration."""
+
+    EXPORT_SCRIPT = str(REPO_ROOT / "tools" / "export_reports.py")
+
+    def test_param_bucketing(self) -> None:
+        import hacktricks_checks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results_dir = Path(tmp)
+            (results_dir / "example.com-crawl-urls.txt").write_text(
+                "https://example.com/item?id=10&sort=asc\n"
+                "https://example.com/search?q=hello\n"
+                "https://example.com/static/app.js\n",
+                encoding="utf-8",
+            )
+            (results_dir / "example.com-dork-urls.txt").write_text(
+                "https://example.com/fetch?url=https://a.test\n"
+                "https://example.com/view?file=readme.txt&template=main\n",
+                encoding="utf-8",
+            )
+            (results_dir / "example.com-live-urls.txt").write_text(
+                "https://example.com/login?next=/dashboard [200]\n"
+                "https://example.com/item?id=10&sort=asc\n",
+                encoding="utf-8",
+            )
+
+            counts = hacktricks_checks.bucket_urls_by_params("example.com", results_dir)
+            self.assertEqual(counts["sqli"], 2)  # item?id=10&sort=asc, search?q=hello
+            self.assertEqual(counts["xss"], 3)  # search?q=, fetch?url=, login?next=
+            self.assertEqual(counts["ssrf"], 2)  # fetch?url=, login?next=
+            self.assertEqual(counts["lfi"], 1)  # view?file=&template=
+            self.assertEqual(counts["redirect"], 2)  # fetch?url=, login?next=
+            self.assertEqual(counts["idor"], 1)  # item?id=10&sort=asc
+
+            sqli_lines = (results_dir / "example.com-params-sqli.txt").read_text(
+                encoding="utf-8"
+            ).splitlines()
+            self.assertEqual(
+                sqli_lines,
+                [
+                    "https://example.com/item?id=10&sort=asc",
+                    "https://example.com/search?q=hello",
+                ],
+            )
+            lfi_lines = (results_dir / "example.com-params-lfi.txt").read_text(
+                encoding="utf-8"
+            ).splitlines()
+            self.assertEqual(
+                lfi_lines,
+                ["https://example.com/view?file=readme.txt&template=main"],
+            )
+
+    def test_spf_dmarc_and_axfr_parsing(self) -> None:
+        import hacktricks_checks
+
+        spf_bad = hacktricks_checks.audit_spf_records(
+            "example.com", ["v=spf1 include:_spf.google.com +all"]
+        )
+        self.assertEqual(len(spf_bad), 1)
+        self.assertEqual(spf_bad[0]["title"], "Permissive SPF Record (+all)")
+
+        spf_ok = hacktricks_checks.audit_spf_records(
+            "example.com", ["v=spf1 include:_spf.google.com ~all"]
+        )
+        self.assertEqual(spf_ok, [])
+
+        dmarc_missing = hacktricks_checks.audit_dmarc_records("example.com", [])
+        self.assertEqual(len(dmarc_missing), 1)
+        self.assertEqual(dmarc_missing[0]["title"], "Missing DMARC Record")
+
+        dmarc_none = hacktricks_checks.audit_dmarc_records(
+            "example.com", ["v=DMARC1; p=none; rua=mailto:dmarc@example.com"]
+        )
+        self.assertEqual(len(dmarc_none), 1)
+        self.assertEqual(dmarc_none[0]["title"], "Permissive DMARC Policy (p=none)")
+
+        dmarc_strict = hacktricks_checks.audit_dmarc_records(
+            "example.com", ["v=DMARC1; p=reject; rua=mailto:dmarc@example.com"]
+        )
+        self.assertEqual(dmarc_strict, [])
+
+        axfr_hit = hacktricks_checks.audit_axfr_output(
+            "example.com",
+            "ns1.example.com",
+            "example.com.\t3600\tIN\tSOA\tns1.example.com. hostmaster.example.com. 1 2 3 4 5\n"
+            "www.example.com.\t3600\tIN\tA\t93.184.216.34\n",
+        )
+        self.assertIsNotNone(axfr_hit)
+        self.assertEqual(axfr_hit["category"], "dns_axfr")
+
+        axfr_fail = hacktricks_checks.audit_axfr_output(
+            "example.com", "ns1.example.com", "; Transfer failed.\n"
+        )
+        self.assertIsNone(axfr_fail)
+
+    def test_sensitive_file_and_cache_probe_with_fake_opener(self) -> None:
+        import hacktricks_checks
+
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes, headers: dict[str, str] | None = None) -> None:
+                self.status = status
+                self._body = body
+                self.headers = headers or {}
+
+            def read(self, _limit: int = -1) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                pass
+
+        class _FakeOpener:
+            def open(self, req: object, timeout: float = 4.0) -> _FakeResp:
+                del timeout
+                url = getattr(req, "full_url", "")
+                req_headers = {k.lower(): v for k, v in getattr(req, "headers", {}).items()}
+                if url.endswith("/.git/HEAD"):
+                    return _FakeResp(200, b"ref: refs/heads/main\n")
+                if url.endswith("/.env"):
+                    return _FakeResp(200, b"APP_ENV=production\nAPP_KEY=base64:secret\n")
+                if url.endswith("/.well-known/openid-configuration"):
+                    return _FakeResp(200, b'{"issuer": "https://example.com"}')
+                if url.endswith("/robots.txt"):
+                    return _FakeResp(200, b"User-agent: *\nDisallow: /admin\n")
+                if url.endswith("/crossdomain.xml"):
+                    return _FakeResp(200, b'<cross-domain-policy><allow-access-from domain="*"/></cross-domain-policy>')
+                if url.endswith("firebaseio.com/.json"):
+                    return _FakeResp(200, b'{"users": {"1": "alice"}}')
+                if url.endswith("/") and req_headers.get("x-forwarded-host") == "parrot-canary.example":
+                    return _FakeResp(
+                        200,
+                        b"<html><script src='https://parrot-canary.example/app.js'></script></html>",
+                        headers={"X-Cache": "HIT"},
+                    )
+                if "api.github.com" in url:
+                    raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+                return _FakeResp(404, b"Not Found")
+
+        opener = _FakeOpener()
+        findings = hacktricks_checks.probe_base_url("https://example.com", opener, {})
+        titles = {f["title"] for f in findings}
+        self.assertIn("Exposed .git/HEAD", titles)
+        self.assertIn("Exposed .env File", titles)
+        self.assertIn("OpenID Configuration Exposed", titles)
+        self.assertIn("robots.txt Disallow Entries", titles)
+        self.assertIn("Permissive crossdomain.xml (Wildcard)", titles)
+        self.assertIn("Potential Unkeyed Cache Poisoning (X-Forwarded-Host)", titles)
+
+        fb = hacktricks_checks.probe_firebase_rtdb("example.com", opener, {})
+        self.assertIsNotNone(fb)
+        self.assertEqual(fb["category"], "cloud_firebase")
+
+        gh = hacktricks_checks.search_github_leaks("example.com", opener, token="fake-token")
+        self.assertEqual(gh, [])
+
+    def test_export_reports_parses_hacktricks_json(self) -> None:
+        import hacktricks_checks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results_dir = Path(tmp)
+            findings = [
+                {
+                    "category": "sensitive_file",
+                    "severity": "high",
+                    "title": "Exposed .git/HEAD",
+                    "target": "https://example.com/.git/HEAD",
+                    "detail": "Git repository metadata exposed (ref: refs/heads/main)",
+                },
+                {
+                    "category": "dns_email",
+                    "severity": "medium",
+                    "title": "Missing DMARC Record",
+                    "target": "_dmarc.example.com",
+                    "detail": "No v=DMARC1 TXT record found at _dmarc.example.com",
+                },
+            ]
+            txt_path, json_path = hacktricks_checks.write_outputs(
+                "example.com",
+                results_dir,
+                {"sqli": 1, "xss": 0, "ssrf": 0, "lfi": 0, "redirect": 0, "idor": 1},
+                findings,
+            )
+            self.assertTrue(txt_path.is_file())
+            self.assertTrue(json_path.is_file())
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    self.EXPORT_SCRIPT,
+                    "--domain",
+                    "example.com",
+                    "--results-dir",
+                    str(results_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            report = json.loads((results_dir / "example.com-findings.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["summary"]["total_findings"], 2)
+            self.assertEqual(report["summary"]["by_severity"]["high"], 1)
+            self.assertEqual(report["summary"]["by_severity"]["medium"], 1)
+            self.assertEqual({f["tool"] for f in report["findings"]}, {"hacktricks_checks"})
+
+            sarif = json.loads((results_dir / "example.com-findings.sarif").read_text(encoding="utf-8"))
+            self.assertEqual(len(sarif["runs"][0]["results"]), 2)
 
 
 if __name__ == "__main__":

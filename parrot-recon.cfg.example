@@ -1,0 +1,69 @@
+# Parrot Recon Configuration Example
+# Copy to `parrot-recon.cfg` in the repository root (auto-sourced on startup)
+# or pass explicitly via `--config <file>`.
+# CLI flags override values defined in this file.
+
+# ---------------------------------------------------------------------------
+# Performance & Scope Controls
+# ---------------------------------------------------------------------------
+
+# Default concurrency/threads for subzy/naabu/httpx/katana/nuclei/ffuf/sqlprobe
+# RECON_THREADS=10
+
+# Global rate limit in requests/sec for naabu/httpx/katana/nuclei/ffuf (unset = unlimited)
+# RATE_LIMIT=50
+
+# Set to 1 to run in passive-only mode (equivalent to --passive; skips active/intrusive checks)
+# PASSIVE_ONLY=0
+
+# ---------------------------------------------------------------------------
+# Scanner Integrations & Authentication
+# ---------------------------------------------------------------------------
+
+# Custom Interactsh server URL for Nuclei OAST (-is)
+# INTERACTSH_SERVER="https://oast.example.com"
+
+# GitHub Personal Access Token for GitHub dorking / secret / subdomain checks
+# GITHUB_TOKEN=""
+
+# Custom HTTP headers (semicolon- or newline-separated, used by sqlprobe)
+# RECON_HEADERS="Authorization: Bearer <token>; X-Scope: bugbounty"
+
+# JWT token for jwt_tool checks when -O/--owasp is enabled
+# RECON_JWT=""
+
+# Set to 1 to enable OWASP active suite (-O/--owasp) by default
+# OWASP_ENABLED=0
+
+# Set to 1 to enable cmsmap fullscan (-F)
+# CMSMAP_FULL=0
+
+# ---------------------------------------------------------------------------
+# Results Web Server
+# ---------------------------------------------------------------------------
+
+# Default port for Results Web Server (-s)
+# RECON_PORT=8098
+
+# Optional Bearer/Basic auth token for Results Web Server
+# RECON_SERVER_TOKEN=""
+
+# ---------------------------------------------------------------------------
+# Notifications (SMTP & Webhooks)
+# ---------------------------------------------------------------------------
+
+# Default recipient email address if -m is omitted
+# MAIL_TO="security@example.com"
+
+# SMTP server configuration
+# SMTP_HOST="smtp.example.com"
+# SMTP_PORT=587
+# SMTP_USER=""
+# SMTP_PASS=""
+# SMTP_FROM="Parrot Recon <recon@example.com>"
+# TLS mode: starttls (default), ssl, none, auto
+# SMTP_TLS="starttls"
+
+# Slack & Discord incoming webhook URLs for completion alerts
+# SLACK_WEBHOOK_URL=""
+# DISCORD_WEBHOOK_URL=""

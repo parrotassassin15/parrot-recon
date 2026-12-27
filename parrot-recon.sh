@@ -44,17 +44,58 @@ if [ -x "$tools_dir/.venv/bin/python3" ]; then
 fi
 tmp_dir=$(mktemp -d -t parrot-recon.XXXXXX)
 
+# Load configuration file (--config <file> or auto-sourced parrot-recon.cfg)
+config_file=""
+_prev_arg=""
+for _arg in "$@"; do
+    if [ "$_prev_arg" = "--config" ]; then
+        config_file="$_arg"
+        _prev_arg=""
+        continue
+    fi
+    case "$_arg" in
+        --config)
+            _prev_arg="--config"
+            ;;
+        --config=*)
+            config_file="${_arg#--config=}"
+            ;;
+    esac
+done
+if [ "$_prev_arg" = "--config" ]; then
+    echo "${red}Option --config requires a file argument.${reset}" >&2
+    exit 1
+fi
+unset _prev_arg _arg
+
+if [ -n "$config_file" ]; then
+    if [ ! -f "$config_file" ]; then
+        echo "${red}Config file not found: $config_file${reset}" >&2
+        exit 1
+    fi
+    set -a
+    # shellcheck source=/dev/null
+    . "$config_file"
+    set +a
+elif [ -f "$working_dir/parrot-recon.cfg" ]; then
+    set -a
+    # shellcheck source=/dev/null
+    . "$working_dir/parrot-recon.cfg"
+    set +a
+fi
+
 # Default options
 server_port=${RECON_PORT:-8098}
 threads=${RECON_THREADS:-10}
 enable_server=0
 enable_udp=0
 enable_owasp=${OWASP_ENABLED:-0}
+passive_mode=${PASSIVE_ONLY:-0}
 mail_recipient=""
 api_collection=""
 domain=""
 target_list=""
-rate_limit=""
+rate_limit=${RATE_LIMIT:-}
 type=""
 wordlist=""
 exclude_file=""
@@ -225,6 +266,8 @@ usage() {
     echo "  -R, -rl <n>      Global rate limit (requests/sec for naabu/httpx/katana/nuclei/ffuf)"
     echo "  -T, --threads <n> Concurrency/threads for subzy/naabu/httpx/katana/nuclei/ffuf (default: 10)"
     echo "  -D, --diff <f>   Baseline findings JSON to diff against in export_reports.py"
+    echo "  --config <file>  Load configuration variables from <file> (default: parrot-recon.cfg)"
+    echo "  --passive        Passive-only mode (skips active/intrusive probing)"
     echo "  -r               Resume mode (skip steps with non-empty output in results dir)"
     echo "  -h               Show this help menu"
     format_newline
@@ -240,6 +283,10 @@ usage() {
     echo "  DISCORD_WEBHOOK_URL  Discord webhook URL for completion notifications"
     echo "  RECON_PORT           Default port for results web server (default: 8098)"
     echo "  RECON_THREADS        Default concurrency/threads (default: 10)"
+    echo "  RATE_LIMIT           Global rate limit (requests/sec)"
+    echo "  PASSIVE_ONLY         Set to 1 to enable passive-only mode (--passive)"
+    echo "  INTERACTSH_SERVER    Custom Interactsh server URL for Nuclei (-is)"
+    echo "  GITHUB_TOKEN         GitHub PAT for dorking/secret/subdomain checks"
     echo "  RECON_SERVER_TOKEN   Bearer/Basic auth token for results web server"
     echo "  CMSMAP_FULL          Set to 1 to enable cmsmap fullscan (-F)"
     echo "  OWASP_ENABLED        Set to 1 to enable OWASP active suite (-O/--owasp)"
@@ -415,15 +462,28 @@ api_scan() {
 
 sql_probe() {
     local target=$1
+    local sqli_urls_file=${2:-}
     local bin=$tmp_dir/parrot-sqltest
 
     if ! (cd "$tools_dir" && go build -o "$bin" . >/dev/null 2>&1); then
-        err "Could not build $tools_dir/main.go (is the gotabulate module available?)"
+        err "Could not build $tools_dir/main.go"
         return 1
     fi
 
-    "$bin" -t "$target" 2>&1 | tee "$results_dir/$domain-sqlerror-probe.txt"
-    return 0
+    local -a probe_args=(-T "$threads")
+    local hdr
+    for hdr in "${http_headers[@]}"; do
+        probe_args+=(-H "$hdr")
+    done
+
+    if [ -n "$sqli_urls_file" ] && [ -s "$sqli_urls_file" ]; then
+        probe_args+=(-l "$sqli_urls_file")
+    else
+        probe_args+=(-t "$target")
+    fi
+
+    "$bin" "${probe_args[@]}" 2>&1 | tee "$results_dir/$domain-sqlerror-probe.txt"
+    return "${PIPESTATUS[0]}"
 }
 
 web_scan() {
@@ -446,13 +506,6 @@ web_scan() {
     if [ -n "$rate_limit" ]; then
         pd_http_args+=(-rl "$rate_limit")
         ffuf_http_args+=(-rate "$rate_limit")
-    fi
-
-    if require_tool go "Go SQL error probe"; then
-        if ! should_skip_resume "SQL error probe" "$results_dir/$domain-sqlerror-probe.txt"; then
-            run_step "SQL error probe" sql_probe "$target" \
-                && saved "SQL Error Probe Saved To: $results_dir/$domain-sqlerror-probe.txt" "$results_dir/$domain-sqlerror-probe.txt"
-        fi
     fi
 
     local dork_pid="" dork_rc_file="$tmp_dir/dork.rc" dork_log="$tmp_dir/dork.log"
@@ -639,6 +692,31 @@ web_scan() {
         fi
     fi
 
+    if [ -f "$tools_dir/hacktricks_checks.py" ] && { [ -x "$python_bin" ] || require_tool python3 "HackTricks checks"; }; then
+        if ! should_skip_resume "HackTricks checks" "$results_dir/$domain-hacktricks.txt"; then
+            local -a ht_args=(--domain "$domain" --results-dir "$results_dir" --threads "$threads")
+            for hdr in "${http_headers[@]}"; do
+                ht_args+=(-H "$hdr")
+            done
+            [ -n "$proxy_url" ] && ht_args+=(-x "$proxy_url")
+            [ "$passive_mode" -eq 1 ] && ht_args+=(--passive)
+            step "Running HackTricks Checks"
+            run_step "HackTricks checks" "$python_bin" "$tools_dir/hacktricks_checks.py" "${ht_args[@]}" \
+                && saved "HackTricks Checks Saved To: $results_dir/$domain-hacktricks.txt" "$results_dir/$domain-hacktricks.txt"
+        fi
+    fi
+
+    if [ "$passive_mode" -eq 1 ]; then
+        info "Skipping Go SQL error probe (--passive)"
+        skipped_steps+=("SQL error probe (passive mode)")
+    elif require_tool go "Go SQL error probe"; then
+        if ! should_skip_resume "SQL error probe" "$results_dir/$domain-sqlerror-probe.txt"; then
+            local sqli_params_file=$results_dir/$domain-params-sqli.txt
+            run_step "SQL error probe" sql_probe "$target" "$sqli_params_file" \
+                && saved "SQL Error Probe Saved To: $results_dir/$domain-sqlerror-probe.txt" "$results_dir/$domain-sqlerror-probe.txt"
+        fi
+    fi
+
     if require_tool cmsmap "CMS enumeration"; then
         if ! should_skip_resume "CMS enumeration" "$results_dir/cmsenum-$domain.txt"; then
             step "Starting CMS Enumeration"
@@ -697,7 +775,9 @@ web_scan() {
         if ! should_skip_resume "Nuclei scans" "$results_dir/nuclei-$domain.txt"; then
             step "Starting Nuclei Scans (background)"
             (
-                nuclei -u "$target" -c "$threads" "${pd_http_args[@]}" -o "$results_dir/nuclei-$domain.txt" >"$nuclei_log" 2>&1
+                local -a nuclei_args=(-u "$target" -c "$threads" "${pd_http_args[@]}" -o "$results_dir/nuclei-$domain.txt")
+                [ -n "${INTERACTSH_SERVER:-}" ] && nuclei_args+=(-is "$INTERACTSH_SERVER")
+                nuclei "${nuclei_args[@]}" >"$nuclei_log" 2>&1
                 echo $? > "$nuclei_rc_file"
             ) &
             nuclei_pid=$!
@@ -1023,7 +1103,9 @@ cloud_scan() {
 
     if have nuclei; then
         if ! should_skip_resume "Nuclei cloud scans" "$results_dir/nuclei-cloud-$domain.txt"; then
-            run_step "Nuclei (cloud)" nuclei -u "$target" -tags cloud,s3,exposure -c "$threads" "${pd_http_args[@]}" -o "$results_dir/nuclei-cloud-$domain.txt" \
+            local -a nuclei_cloud_args=(-u "$target" -tags cloud,s3,exposure -c "$threads" "${pd_http_args[@]}" -o "$results_dir/nuclei-cloud-$domain.txt")
+            [ -n "${INTERACTSH_SERVER:-}" ] && nuclei_cloud_args+=(-is "$INTERACTSH_SERVER")
+            run_step "Nuclei (cloud)" nuclei "${nuclei_cloud_args[@]}" \
                 && saved "Nuclei Cloud Results Saved To: $results_dir/nuclei-cloud-$domain.txt" "$results_dir/nuclei-cloud-$domain.txt"
         fi
     fi
@@ -1332,10 +1414,18 @@ fix_permissions() {
 # Entry point
 # ---------------------------------------------------------------------------
 
-# Normalize -rl / --rate-limit / --resume / --diff / --threads before getopts
+# Normalize -rl / --rate-limit / --resume / --diff / --threads / --passive / --config before getopts
 normalized_args=()
+_skip_next=0
 for arg in "$@"; do
+    if [ "$_skip_next" -eq 1 ]; then
+        _skip_next=0
+        continue
+    fi
     case "$arg" in
+        --config)         _skip_next=1 ;;
+        --config=*)       ;;
+        --passive)        normalized_args+=("-P") ;;
         -rl|--rate-limit) normalized_args+=("-R") ;;
         --resume)         normalized_args+=("-r") ;;
         --diff)           normalized_args+=("-D") ;;
@@ -1346,9 +1436,10 @@ for arg in "$@"; do
         *)                normalized_args+=("$arg") ;;
     esac
 done
+unset _skip_next
 set -- "${normalized_args[@]}"
 
-while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:D:T:Orsuh" opt; do
+while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:D:T:POrsuh" opt; do
     case ${opt} in
         d )
             domain=${OPTARG}
@@ -1400,6 +1491,9 @@ while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:D:T:Orsuh" opt; do
             ;;
         T )
             threads=${OPTARG}
+            ;;
+        P )
+            passive_mode=1
             ;;
         r )
             resume_mode=1
@@ -1458,6 +1552,8 @@ if [ -n "$target_list" ]; then
         [ -n "$proxy_url" ] && child_args+=(-x "$proxy_url")
         [ -n "$rate_limit" ] && child_args+=(-R "$rate_limit")
         child_args+=(-T "$threads")
+        [ "$passive_mode" -eq 1 ] && child_args+=(--passive)
+        [ -n "$config_file" ] && child_args+=(--config "$config_file")
         [ "$resume_mode" -eq 1 ] && child_args+=(-r)
         for h in "${http_headers[@]}"; do child_args+=(-H "$h"); done
         "$0" "${child_args[@]}" || list_rc=1

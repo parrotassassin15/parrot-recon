@@ -1,0 +1,11 @@
+services:
+  parrot-recon:
+    build: .
+    container_name: parrot-recon
+    volumes:
+      - ./results:/opt/parrot-recon/results
+      - ./parrot-recon.cfg:/opt/parrot-recon/parrot-recon.cfg:ro
+    env_file:
+      - path: .env
+        required: false
+    network_mode: host
