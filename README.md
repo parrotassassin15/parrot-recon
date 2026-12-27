@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/demo.gif" alt="Parrot Recon terminal demo running a full WEB + API reconnaissance pipeline" width="820" />
+  <img src="docs/demo.gif?v=2" alt="Parrot Recon terminal demo running a full WEB + API reconnaissance pipeline" width="820" />
 </p>
 
 > [!WARNING]
