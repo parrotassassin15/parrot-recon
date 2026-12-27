@@ -55,9 +55,10 @@ sudo ./parrot-recon.sh -d example.com -t WEB -s
 flowchart LR
     T["Target Domain / OpenAPI / Postman"] --> M{"Scan Mode (-t)"}
     M -->|API| A["URL Extraction -> Nmap Vuln -> Nikto -> Unauth 200 Probe"]
-    M -->|WEB| W1["OSINT: Subenum + Dorking + SQL Probe"]
+    M -->|CLOUD| C["cloud_recon.py: S3/Azure/GCP Buckets + SaaS DNS Fingerprinting"]
+    M -->|WEB| W1["OSINT: Subenum + ASNMap + Dorking + SQL Probe"]
     W1 --> W2["Infra: Nmap TCP/UDP + WAF + Subzy Takeover"]
-    W2 --> W3["App & TLS: Nuclei + Nikto + SSLyze + Headers + CORS + Headi + ffuf"]
+    W2 --> W3["App, JS & AI: Nuclei + Nikto + SSLyze + Headers + CORS + Secrets/API/AI + gowitness + ffuf"]
     M -->|ALL| A
     A --> R["results/<domain>/ + Summary MD & HTML"]
     W3 --> R
@@ -72,17 +73,21 @@ flowchart LR
 | Mode | Stage | Tool / Module | Purpose |
 | :--- | :--- | :--- | :--- |
 | **WEB** | Subdomain Enum | `tools/subenum.sh` (`crt.sh`, Certspotter, HackerTarget, RapidDNS, `subfinder`, `sublist3r`) | Passive subdomain discovery |
+| **WEB** | ASN & CIDR Mapping | `asnmap` | Map target domains to ASNs, orgs, and IP/CIDR ranges |
 | **WEB** | DNS & Takeover | `dnsx` + `subzy` | DNS resolution, wildcard filtering, and dangling CNAME takeover checks |
 | **WEB** | Live HTTP & Crawl | `httpx` + `katana` + `gau` | Live URL probing, tech detection, JS endpoint & archive crawling |
+| **WEB** | Visual Recon | `gowitness` | Capture headless browser screenshots of live HTTP/HTTPS targets |
 | **WEB** | Port & Service Scan | `naabu` + `nmap` (TCP `-sV -sC`, optional UDP `-u`) | Fast port sweep feeding targeted Nmap service/NSE scans |
 | **WEB** | WAF Detection | `wafw00f` | Identify Cloudflare, AWS WAF, Akamai, etc. |
 | **WEB** | Vulnerability Scan | `nuclei` + `nikto` + `cmsmap` | CVEs, misconfigurations, exposures, CMS checks |
 | **WEB** | TLS & HTTP Security | `sslyze` + `shcheck.py` + `cors_scanner.py` + `headi` | Heartbleed/ROBOT, security headers, CORS, header injection |
+| **WEB** | JS Secrets & API/AI | `tools/secrets_and_api.py` | Scan JS/crawl assets for masked secrets, GraphQL introspection, Swagger/OpenAPI, and AI/LLM/MCP endpoints |
 | **WEB** | SQL Error Probe | `tools/main.go` | Automated SQL error pattern probing |
 | **WEB** | Content Discovery | `ffuf` / `dirsearch` (with `-w`) | Directory and endpoint brute-forcing |
+| **CLOUD** | Cloud & SaaS Recon | `tools/cloud_recon.py` | Enumerate AWS S3, Azure Blob, GCP Storage buckets and SaaS DNS fingerprints |
 | **API** | Spec Parsing | Python OpenAPI / Postman parser | Extract absolute API endpoints from `-c` |
 | **API** | Host & Auth Checks | `nmap --script=vuln` + `nikto` + HTTP 200 probe | TLS/host vulns and unauthenticated endpoint exposure |
-| **ALL** | Full Pipeline | `API` + `WEB` | Runs API checks (when `-c` is provided) followed by full WEB recon |
+| **ALL** | Full Pipeline | `API` + `WEB` + `CLOUD` | Runs API checks (when `-c` is provided), full WEB recon, and CLOUD recon |
 
 ---
 
@@ -107,14 +112,14 @@ The installer pulls system packages (`nmap`, `nikto`, `ffuf`, `sslyze`, `wafw00f
 ## Command-Line Flags
 
 ```bash
-sudo ./parrot-recon.sh -d <domain> -t <WEB|API|ALL> [options]
+sudo ./parrot-recon.sh -d <domain> -t <WEB|API|CLOUD|ALL> [options]
 ```
 
 | Flag | Description | Default |
 | :--- | :--- | :--- |
 | `-d` | Target domain (valid hostname). Required unless `-l` is given. | — |
 | `-l` | Target list file (one domain per line). | — |
-| `-t` | Scan type: `WEB`, `API`, or `ALL` (case-insensitive). **Required.** | — |
+| `-t` | Scan type: `WEB`, `API`, `CLOUD`, or `ALL` (case-insensitive). **Required.** | — |
 | `-w` | Wordlist path for content discovery (`ffuf` / `dirsearch`). | — |
 | `-c` | API collection file (`.json` Postman or `.yaml`/`.yml` OpenAPI). **Required for `API`.** | — |
 | `-m` | Recipient email address for SMTP completion notification. | `$MAIL_TO` |
@@ -190,6 +195,11 @@ results/
 ├── <domain>-content-discovery.json      ffuf (only with -w)
 ├── <domain>-api-urls.txt                URLs pulled from the collection
 ├── <domain>-api-authcheck.txt           Unauthenticated-access results
+├── <domain>-asnmap.txt                  ASN/CIDR mapping (asnmap)
+├── <domain>-cloud.{txt,json}            Cloud bucket & SaaS DNS findings (-t CLOUD / ALL)
+├── <domain>-secrets.json                Masked JS/HTML secret findings
+├── <domain>-api-ai.json                 GraphQL, OpenAPI/Swagger & AI/LLM/MCP probes
+├── screenshots-<domain>/                Web screenshots (gowitness)
 ├── nikto-<domain>.txt
 ├── nikto-api-<host>.txt
 ├── nmap-api-vuln-<host>.{nmap,gnmap,xml}

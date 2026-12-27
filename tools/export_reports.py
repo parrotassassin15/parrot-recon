@@ -230,6 +230,69 @@ def parse_cloud_json(path: Path, domain: str) -> list[dict[str, str]]:
     return findings
 
 
+def parse_secrets_json(path: Path, domain: str) -> list[dict[str, str]]:
+    """Parse <domain>-secrets.json for masked JS/endpoint secret findings."""
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    findings: list[dict[str, str]] = []
+    for entry in data.get("findings", []):
+        if not isinstance(entry, dict):
+            continue
+        secret_type = str(entry.get("type") or "Secret")
+        url = str(entry.get("url") or domain)
+        masked = str(entry.get("masked_value") or "")
+        status_code = entry.get("status_code", 200)
+        severity = "critical" if secret_type == "Private Key" else "high"
+        findings.append(
+            {
+                "tool": "secrets_and_api",
+                "severity": severity,
+                "title": f"Exposed {secret_type} in JS/Endpoint",
+                "target": url,
+                "detail": f"type={secret_type} masked={masked} status={status_code}",
+            }
+        )
+    return findings
+
+
+def parse_api_ai_json(path: Path, domain: str) -> list[dict[str, str]]:
+    """Parse <domain>-api-ai.json for GraphQL, OpenAPI, and AI/LLM/MCP findings."""
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    category_meta = {
+        "graphql_introspection": ("high", "GraphQL Introspection Enabled"),
+        "openapi_exposure": ("medium", "Exposed OpenAPI/Swagger Spec"),
+        "ai_llm_mcp": ("high", "Exposed AI/LLM/MCP Endpoint"),
+    }
+    findings: list[dict[str, str]] = []
+    for entry in data.get("findings", []):
+        if not isinstance(entry, dict):
+            continue
+        category = str(entry.get("category") or "api_ai")
+        severity, label = category_meta.get(category, ("medium", f"API/AI Exposure ({category})"))
+        url = str(entry.get("url") or domain)
+        req_path = str(entry.get("path") or "")
+        detail = str(entry.get("detail") or "")
+        findings.append(
+            {
+                "tool": "secrets_and_api",
+                "severity": severity,
+                "title": f"{label}: {req_path}" if req_path else label,
+                "target": url,
+                "detail": detail or f"category={category} path={req_path}",
+            }
+        )
+    return findings
+
+
 def parse_nikto_file(path: Path, default_target: str) -> list[dict[str, str]]:
     """Parse a nikto text report file."""
     findings: list[dict[str, str]] = []
@@ -397,6 +460,8 @@ def export_reports(domain: str, results_dir: Path) -> tuple[Path, Path]:
     findings.extend(parse_shcheck(results_dir / f"{domain}-shcheck.txt", domain))
     findings.extend(parse_api_authcheck(results_dir / f"{domain}-api-authcheck.txt", domain))
     findings.extend(parse_cloud_json(results_dir / f"{domain}-cloud.json", domain))
+    findings.extend(parse_secrets_json(results_dir / f"{domain}-secrets.json", domain))
+    findings.extend(parse_api_ai_json(results_dir / f"{domain}-api-ai.json", domain))
 
     nikto_files: list[Path] = []
     main_nikto = results_dir / f"nikto-{domain}.txt"

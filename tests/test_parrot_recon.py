@@ -353,6 +353,27 @@ class TestServeResults(unittest.TestCase):
         status_query, _ = self._request("/api/files?token=test-secret-token")
         self.assertEqual(status_query, 200)
 
+    def test_screenshots_listing_and_raw_serving(self) -> None:
+        shots_dir = self.results_dir / "screenshots-example.com"
+        shots_dir.mkdir()
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        (shots_dir / "home.png").write_bytes(png_bytes)
+        (shots_dir / "ignore.txt").write_text("not-an-image", encoding="utf-8")
+
+        status, body = self._request("/api/files")
+        self.assertEqual(status, 200)
+        entries = json.loads(body.decode("utf-8"))
+        names = [e["name"] for e in entries]
+        self.assertIn("screenshots-example.com/home.png", names)
+        self.assertNotIn("screenshots-example.com/ignore.txt", names)
+
+        status_raw, raw_body = self._request("/raw/screenshots-example.com/home.png")
+        self.assertEqual(status_raw, 200)
+        self.assertEqual(raw_body, png_bytes)
+
+        status_trav, _ = self._request("/raw/../outside_secret.txt")
+        self.assertEqual(status_trav, 403)
+
 
 class TestParrotReconCLI(unittest.TestCase):
     """Tests for parrot-recon.sh CLI flags."""
@@ -472,6 +493,125 @@ class TestCloudRecon(unittest.TestCase):
             sarif = json.loads((results_dir / "example.com-findings.sarif").read_text(encoding="utf-8"))
             self.assertEqual(len(sarif["runs"][0]["results"]), 1)
             self.assertEqual(sarif["runs"][0]["results"][0]["level"], "error")
+
+
+class TestSecretsAndApi(unittest.TestCase):
+    """Tests for tools/secrets_and_api.py and export_reports integration."""
+
+    EXPORT_SCRIPT = str(REPO_ROOT / "tools" / "export_reports.py")
+
+    def test_secret_masking_and_regex(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+        try:
+            import secrets_and_api
+        finally:
+            sys.path.pop(0)
+
+        raw_token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+        masked = secrets_and_api.mask_secret(raw_token)
+        self.assertEqual(masked, "ghp_12...wxyz")
+        self.assertNotIn(raw_token, masked)
+
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes) -> None:
+                self.status = status
+                self._body = body
+                self.headers = {"Content-Type": "application/javascript"}
+
+            def read(self, _limit: int = -1) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                pass
+
+        class _FakeOpener:
+            def open(self, _req: object, timeout: float = 4.0) -> _FakeResp:
+                del timeout
+                return _FakeResp(200, f'const token = "{raw_token}";'.encode("utf-8"))
+
+        findings = secrets_and_api.scan_js_url(
+            "https://example.com/app.js", _FakeOpener(), {}
+        )
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["type"], "GitHub Token")
+        self.assertEqual(findings[0]["masked_value"], "ghp_12...wxyz")
+
+    def test_export_reports_parses_secrets_and_api_ai_json(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+        try:
+            import secrets_and_api
+        finally:
+            sys.path.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results_dir = Path(tmp)
+            secrets_txt, secrets_json = secrets_and_api.write_secrets_outputs(
+                "example.com",
+                results_dir,
+                ["https://example.com/app.js"],
+                [
+                    {
+                        "url": "https://example.com/app.js",
+                        "status_code": 200,
+                        "type": "GitHub Token",
+                        "masked_value": "ghp_12...wxyz",
+                    }
+                ],
+            )
+            api_txt, api_json = secrets_and_api.write_api_ai_outputs(
+                "example.com",
+                results_dir,
+                ["https://example.com"],
+                [
+                    {
+                        "category": "graphql_introspection",
+                        "base_url": "https://example.com",
+                        "path": "/graphql",
+                        "url": "https://example.com/graphql",
+                        "status_code": 200,
+                        "detail": "Introspection enabled (12 types)",
+                    },
+                    {
+                        "category": "openapi_exposure",
+                        "base_url": "https://example.com",
+                        "path": "/openapi.json",
+                        "url": "https://example.com/openapi.json",
+                        "status_code": 200,
+                        "detail": "Exposed spec (version: 3.0.1, paths: 5)",
+                    },
+                ],
+            )
+            self.assertTrue(secrets_txt.is_file() and secrets_json.is_file())
+            self.assertTrue(api_txt.is_file() and api_json.is_file())
+            self.assertNotIn("ghp_1234567890", secrets_txt.read_text(encoding="utf-8"))
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    self.EXPORT_SCRIPT,
+                    "--domain",
+                    "example.com",
+                    "--results-dir",
+                    str(results_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            report = json.loads((results_dir / "example.com-findings.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["summary"]["total_findings"], 3)
+            self.assertEqual(report["summary"]["by_severity"]["high"], 2)
+            self.assertEqual(report["summary"]["by_severity"]["medium"], 1)
+            tools = {f["tool"] for f in report["findings"]}
+            self.assertEqual(tools, {"secrets_and_api"})
+
+            sarif = json.loads((results_dir / "example.com-findings.sarif").read_text(encoding="utf-8"))
+            self.assertEqual(len(sarif["runs"][0]["results"]), 3)
 
 
 if __name__ == "__main__":

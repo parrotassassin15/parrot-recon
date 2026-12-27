@@ -74,6 +74,8 @@ def identify_tool(filename):
         return "Extracted API Endpoints", "api"
     if "api-authcheck" in fn:
         return "API Authentication Bypass Check", "api"
+    if "screenshots" in fn or fn.endswith(".png"):
+        return "Web Screenshots", "screenshots"
     if "summary" in fn:
         return "Executive Scan Summary", "summary"
     return "Artifact", "general"
@@ -97,6 +99,26 @@ def render_dashboard_html(results_dir, target_filter=None):
                     "bytes": size,
                     "mtime": mod_time
                 })
+            elif os.path.isdir(full_path) and entry.startswith("screenshots-"):
+                for sub_entry in sorted(os.listdir(full_path)):
+                    if not sub_entry.lower().endswith(".png"):
+                        continue
+                    sub_path = os.path.join(full_path, sub_entry)
+                    if not os.path.isfile(sub_path):
+                        continue
+                    rel_name = f"{entry}/{sub_entry}"
+                    if target_filter and target_filter not in rel_name:
+                        continue
+                    size, size_str, mod_time = get_file_metadata(sub_path)
+                    tool_name, tool_tag = identify_tool(rel_name)
+                    files_data.append({
+                        "name": rel_name,
+                        "tool": tool_name,
+                        "tag": tool_tag,
+                        "size": size_str,
+                        "bytes": size,
+                        "mtime": mod_time
+                    })
 
     # Summary counts
     total_files = len(files_data)
@@ -108,7 +130,7 @@ def render_dashboard_html(results_dir, target_filter=None):
 
     rows_html = ""
     for f in files_data:
-        is_viewable = f["name"].endswith((".txt", ".md", ".json", ".csv", ".nmap", ".gnmap", ".xml", ".html"))
+        is_viewable = f["name"].lower().endswith((".txt", ".md", ".json", ".csv", ".nmap", ".gnmap", ".xml", ".html", ".png"))
         view_btn = f'''<button class="btn btn-view" onclick="viewFile('{html.escape(f["name"])}')">Preview</button>''' if is_viewable else ""
         download_btn = f'''<a class="btn btn-dl" href="/raw/{html.escape(f["name"])}" download>Download</a>'''
         badge_cls = f"badge-{f['tag']}"
@@ -395,6 +417,7 @@ def render_dashboard_html(results_dir, target_filter=None):
             </div>
             <div class="modal-body">
                 <pre id="modalContent" class="preview-code">Loading...</pre>
+                <img id="modalImage" alt="Screenshot preview" style="display:none; max-width:100%; height:auto; border-radius:4px;" />
             </div>
         </div>
     </div>
@@ -420,16 +443,28 @@ def render_dashboard_html(results_dir, target_filter=None):
 
         function viewFile(name) {{
             document.getElementById('modalFilename').textContent = name;
-            document.getElementById('modalContent').textContent = "Loading file content...";
+            const preEl = document.getElementById('modalContent');
+            const imgEl = document.getElementById('modalImage');
+            const encodedPath = name.split('/').map(encodeURIComponent).join('/');
+            const rawUrl = '/raw/' + encodedPath + (urlToken ? '?token=' + encodeURIComponent(urlToken) : '');
             document.getElementById('previewModal').style.display = 'block';
-            const rawUrl = '/raw/' + encodeURIComponent(name) + (urlToken ? '?token=' + encodeURIComponent(urlToken) : '');
+            if (name.toLowerCase().endsWith('.png')) {{
+                preEl.style.display = 'none';
+                imgEl.style.display = 'block';
+                imgEl.src = rawUrl;
+                return;
+            }}
+            imgEl.style.display = 'none';
+            imgEl.removeAttribute('src');
+            preEl.style.display = 'block';
+            preEl.textContent = "Loading file content...";
             fetch(rawUrl)
                 .then(r => r.text())
                 .then(t => {{
-                    document.getElementById('modalContent').textContent = t;
+                    preEl.textContent = t;
                 }})
                 .catch(err => {{
-                    document.getElementById('modalContent').textContent = "Failed to load preview: " + err;
+                    preEl.textContent = "Failed to load preview: " + err;
                 }});
         }}
 
@@ -587,6 +622,24 @@ class ResultsHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                             "size_formatted": size_str,
                             "modified": mod_time
                         })
+                    elif os.path.isdir(full) and f.startswith("screenshots-"):
+                        for sub in sorted(os.listdir(full)):
+                            if not sub.lower().endswith(".png"):
+                                continue
+                            sub_full = os.path.join(full, sub)
+                            if not os.path.isfile(sub_full):
+                                continue
+                            rel_name = f"{f}/{sub}"
+                            size, size_str, mod_time = get_file_metadata(sub_full)
+                            tool_name, tool_tag = identify_tool(rel_name)
+                            files_meta.append({
+                                "name": rel_name,
+                                "tool": tool_name,
+                                "tag": tool_tag,
+                                "size_bytes": size,
+                                "size_formatted": size_str,
+                                "modified": mod_time
+                            })
             body = json.dumps(files_meta, indent=2).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -596,10 +649,14 @@ class ResultsHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if path.startswith("/raw/"):
-            filename = os.path.basename(path[5:])
-            file_path = os.path.join(self.results_dir, filename)
+            rel_path = unquote(path[5:]).lstrip("/")
+            base_real = os.path.realpath(self.results_dir)
+            file_path = os.path.realpath(os.path.join(base_real, rel_path))
+            if not (file_path == base_real or file_path.startswith(base_real + os.sep)):
+                self.send_error(403, "Forbidden")
+                return
             if not os.path.isfile(file_path):
-                self.send_error(404, f"File {filename} not found")
+                self.send_error(404, f"File {rel_path} not found")
                 return
 
             try:

@@ -941,6 +941,50 @@ web_scan() {
         fi
     fi
 
+    if have asnmap; then
+        local asn_file=$results_dir/$domain-asn.txt
+        if ! should_skip_resume "ASN mapping (asnmap)" "$asn_file"; then
+            step "Running ASN Mapping (asnmap)"
+            run_step "asnmap" asnmap -d "$domain" -silent -o "$asn_file" \
+                && saved "ASN Results Saved To: $asn_file" "$asn_file"
+        fi
+        if have mapcidr && [ -s "$asn_file" ]; then
+            local cidr_file=$results_dir/$domain-cidr.txt
+            if ! should_skip_resume "CIDR expansion (mapcidr)" "$cidr_file"; then
+                step "Expanding CIDRs (mapcidr)"
+                run_step "mapcidr" bash -c 'mapcidr -silent < "$1" > "$2"' _ "$asn_file" "$cidr_file" \
+                    && saved "CIDR Results Saved To: $cidr_file" "$cidr_file"
+            fi
+        fi
+    fi
+
+    if [ -f "$working_dir/tools/secrets_and_api.py" ] && { [ -x "$python_bin" ] || require_tool python3 "Secrets & API discovery"; }; then
+        if ! should_skip_resume "Secrets & API discovery" "$results_dir/$domain-secrets.json"; then
+            declare -a secrets_args=(--domain "$domain" --results-dir "$results_dir" --threads "$threads")
+            for hdr in "${http_headers[@]}"; do
+                secrets_args+=(-H "$hdr")
+            done
+            if [ -n "$proxy_url" ]; then
+                secrets_args+=(-x "$proxy_url")
+            fi
+            step "Running Secrets & API Discovery"
+            run_step "Secrets & API discovery" "$python_bin" "$working_dir/tools/secrets_and_api.py" "${secrets_args[@]}" \
+                && saved "Secrets & API Results Saved To: $results_dir/$domain-secrets.txt" "$results_dir/$domain-secrets.txt"
+        fi
+    fi
+
+    if have gowitness && [ -s "$live_urls_file" ]; then
+        local screenshots_dir="$results_dir/screenshots-$domain"
+        if [ -n "$(ls -A "$screenshots_dir" 2>/dev/null)" ] && should_skip_resume "Visual screenshots (gowitness)" "$screenshots_dir"; then
+            :
+        else
+            mkdir -p "$screenshots_dir"
+            step "Capturing Screenshots (gowitness)"
+            run_step "gowitness" gowitness scan file -f "$live_urls_file" --screenshot-path "$screenshots_dir" --write-none \
+                && ok "Screenshots Saved To: $screenshots_dir"
+        fi
+    fi
+
     return 0
 }
 

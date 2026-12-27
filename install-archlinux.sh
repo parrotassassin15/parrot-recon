@@ -65,8 +65,10 @@ go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest
 go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@latest
 go install -v github.com/projectdiscovery/katana/cmd/katana@latest
 go install -v github.com/projectdiscovery/asnmap/cmd/asnmap@latest
+go install -v github.com/projectdiscovery/mapcidr/cmd/mapcidr@latest
 go install -v github.com/lc/gau/v2/cmd/gau@latest
 go install -v github.com/trufflesecurity/trufflehog/v3@latest
+go install -v github.com/sensepost/gowitness@latest
 
 # tools/ already ships its own go.mod - fetch its deps from inside it.
 # ('go mod tidy' before 'go mod init' could never work, and running either from
