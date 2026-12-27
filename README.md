@@ -30,229 +30,200 @@
 ## Table of Contents
 
 - [Quickstart](#quickstart)
-- [Pipeline Architecture](#pipeline-architecture)
-- [Scan Modes & Tool Matrix](#scan-modes--tool-matrix)
-- [Install](#install)
-- [Command-Line Flags](#command-line-flags)
-- [Environment Variables](#environment-variables)
-- [Results Dashboard & WebDAV](#results-dashboard--webdav)
-- [Contributing](#contributing)
+- [How It Works](#how-it-works)
+- [Scan Modes & Modules](#scan-modes--modules)
+- [Usage & Configuration](#usage--configuration)
+- [Dashboard & Outputs](#dashboard--outputs)
+- [Contributing & License](#contributing--license)
 
 ---
 
 ## Quickstart
 
+### Local Install (Arch / Debian / Ubuntu / Kali)
+
 ```bash
 git clone https://github.com/parrotassassin15/parrot-recon.git && cd parrot-recon
-sudo chmod +x install-archlinux.sh install-debian.sh parrot-recon.sh
-sudo ./install-archlinux.sh   # or sudo ./install-debian.sh on Debian/Ubuntu/Kali
-sudo ./parrot-recon.sh -d example.com -t WEB -s
+chmod +x install-archlinux.sh install-debian.sh parrot-recon.sh
+sudo ./install-archlinux.sh   # or: sudo ./install-debian.sh
 ```
 
----
-
-## Pipeline Architecture
-
-```mermaid
-flowchart LR
-    T["Target Domain / OpenAPI / Postman"] --> M{"Scan Mode (-t)"}
-    M -->|API| A["URL Extraction -> Nmap Vuln -> Nikto -> Unauth 200 Probe"]
-    M -->|CLOUD| C["cloud_recon.py: S3/Azure/GCP Buckets + SaaS DNS Fingerprinting"]
-    M -->|WEB| W1["OSINT & DNS: Subenum + alterx/dnsx + ASNMap + Dorking"]
-    W1 --> W2["Infra & NET: Naabu + Nmap TCP/UDP + network_enum.py (SMTP/SNMP/SMB/LDAP) + WAF + Subzy"]
-    W2 --> W3["App, Params & AI: httpx/katana/gau + Param Triage + Nuclei (interactsh) + Secrets/API/AI + OAuth/Desync/SSTI + SQL Probe + gowitness"]
-    M -->|ALL| A
-    A --> R["results/<domain>/ + JSON/SARIF + Summary MD & HTML"]
-    W3 --> R
-    R --> S["serve_results.py (Dashboard + Screenshots + WebDAV :8098)"]
-    R --> E["SMTP / Slack / Discord Alerts"]
-```
-
----
-
-## Scan Modes & Tool Matrix
-
-| Mode | Stage | Tool / Module | Purpose |
-| :--- | :--- | :--- | :--- |
-| **WEB** | Subdomain Enum | `tools/subenum.sh` (`crt.sh`, Certspotter, HackerTarget, RapidDNS, `subfinder`, `sublist3r`, `alterx` + `dnsx`) | Passive discovery plus active subdomain permutations & resolution (skipped with `--passive`) |
-| **WEB** | ASN & CIDR Mapping | `asnmap` + `mapcidr` | Map target domains to ASNs, orgs, and IP/CIDR ranges |
-| **WEB** | DNS & Takeover | `dnsx` + `subzy` | DNS resolution, wildcard filtering, and dangling CNAME takeover checks |
-| **WEB** | Live HTTP & Crawl | `httpx` + `katana` + `gau` | Live URL probing, tech detection, JS endpoint & archive crawling |
-| **WEB** | Visual Recon | `gowitness` | Capture headless browser screenshots of live HTTP/HTTPS targets |
-| **WEB** | Port & Service Scan | `naabu` + `nmap` (TCP `-sV -sC`, optional UDP `-u`) | Fast port sweep feeding targeted Nmap service/NSE scans |
-| **NET** | External IP Service Enum | `tools/network_enum.py` | Port-triggered SMTP banner/`VRFY`, pure-Python SNMPv1 (`public`/`private`), SMB null-session, and LDAP anon-bind checks |
-| **WEB** | WAF Detection | `wafw00f` | Identify Cloudflare, AWS WAF, Akamai, etc. |
-| **WEB** | Vulnerability Scan | `nuclei` + `nikto` + `cmsmap` | CVEs, misconfigurations, exposures, CMS checks (supports `INTERACTSH_SERVER` OOB) |
-| **WEB** | TLS & HTTP Security | `sslyze` + `shcheck.py` + `cors_scanner.py` + `headi` | Heartbleed/ROBOT, security headers, CORS, header injection |
-| **WEB** | JS Secrets & API/AI | `tools/secrets_and_api.py` | Scan JS/crawl assets for masked secrets, GraphQL introspection, Swagger/OpenAPI, and AI/LLM/MCP endpoints |
-| **WEB** | DNS, Param Triage & Web Probes | `tools/hacktricks_checks.py` | SPF/DMARC/AXFR audit, `gf`-style param bucketing (`sqli`/`xss`/`ssrf`/`lfi`/`redirect`/`idor`), `.git`/`.env`/OIDC/Firebase, cache canary & GitHub leaks |
-| **WEB** | Advanced Web Probes | `tools/advanced_web_checks.py` | OAuth/OIDC `redirect_uri` & `state` audit, non-poisoning HTTP desync check, baseline-diffed SSTI & prototype pollution canaries |
-| **WEB** | SQL Error Probe | `tools/main.go` | Post-crawl error-based SQLi probing on parameterized URLs with baseline diffing & DB error signatures |
-| **WEB** | Content Discovery | `ffuf` / `dirsearch` (with `-w`) | Directory and endpoint brute-forcing |
-| **CLOUD** | Cloud & SaaS Recon | `tools/cloud_recon.py` | Enumerate AWS S3, Azure Blob, GCP Storage buckets and SaaS DNS fingerprints |
-| **API** | Spec Parsing | Python OpenAPI / Postman parser | Extract absolute API endpoints from `-c` |
-| **API** | Host & Auth Checks | `nmap --script=vuln` + `nikto` + HTTP 200 probe | TLS/host vulns and unauthenticated endpoint exposure |
-| **ALL** | Full Pipeline | `API` + `WEB` + `CLOUD` | Runs API checks (when `-c` is provided), full WEB recon, and CLOUD recon |
-
----
-
-## Install
-
-### Arch Linux / BlackArch
-
-```bash
-sudo ./install-archlinux.sh
-```
-
-### Debian / Ubuntu / Kali
-
-```bash
-sudo ./install-debian.sh
-```
-
-### Docker (Recommended for Isolated Runs)
+### Docker
 
 ```bash
 cp parrot-recon.cfg.example parrot-recon.cfg   # optional
 docker compose run --rm parrot-recon -d example.com -t WEB
 ```
 
-The installers pull system packages (`nmap`, `nikto`, `ffuf`, `sslyze`, `wafw00f`, `curl`), install Go binaries (`subfinder`, `nuclei`, `subzy`, `dnsx`, `alterx`, `httpx`, `naabu`, `katana`, `asnmap`, `mapcidr`, `gau`, `gowitness`), and build the bundled helpers in `tools/`.
+### Common Runs
+
+```bash
+sudo ./parrot-recon.sh -d example.com -t WEB -s           # Full web + infra + dashboard
+sudo ./parrot-recon.sh -d example.com -t WEB --passive    # Zero-touch passive OSINT only
+sudo ./parrot-recon.sh -d example.com -t API -c spec.yaml # OpenAPI / Postman audit
+sudo ./parrot-recon.sh -d example.com -t CLOUD            # S3, Azure Blob & GCP buckets
+sudo ./parrot-recon.sh -d example.com -t ALL -u -O -s     # Everything + UDP + OWASP suite
+```
 
 ---
 
-## Command-Line Flags
+## How It Works
+
+```mermaid
+flowchart LR
+    T["Target (-d / -l / -c)"] --> M{"Mode (-t)"}
+    M -->|WEB| P1["1. OSINT & DNS<br/>subenum, alterx/dnsx, asnmap"]
+    P1 --> P2["2. Infra & NET<br/>naabu, nmap, network_enum.py, subzy, wafw00f"]
+    P2 --> P3["3. Web, API & AI<br/>httpx, katana, gau, nuclei, secrets, OAuth/SSTI, gowitness"]
+    M -->|API| A["OpenAPI/Postman -> Nmap Vuln -> Nikto -> Unauth Probe"]
+    M -->|CLOUD| C["cloud_recon.py -> Buckets + SaaS DNS"]
+    M -->|ALL| A
+    P3 --> R["JSON / SARIF / MD / HTML + WebDAV Dashboard (:8098)"]
+    A --> R
+    C --> R
+```
+
+1. **Discovery & DNS:** Passive OSINT (`crt.sh`, `subfinder`, `sublist3r`), active permutations (`alterx` + `dnsx`), ASN/CIDR mapping (`asnmap`, `mapcidr`), and DNS/SPF/DMARC/AXFR checks.
+2. **Infra & External IPs (`NET`):** Fast port sweeps (`naabu` -> `nmap`), port-triggered service checks (`SMTP`, `SNMP`, `SMB`, `LDAP`), WAF detection, and subdomain takeover checks (`subzy`).
+3. **Web, API, AI & Cloud:** Live probing (`httpx`), crawling (`katana`, `gau`), param bucketing, `nuclei` (with optional `interactsh`), JS secret scanning, GraphQL/OpenAPI/AI/MCP probes, OAuth/desync/SSTI checks, SQL error probing, and `gowitness` screenshots.
+4. **Reporting & Triage:** Exports normalized JSON, SARIF v2.1.0, delta diffs (`--diff`), Markdown/HTML summaries, optional SMTP/Slack/Discord alerts, and a local WebDAV dashboard.
+
+---
+
+## Scan Modes & Modules
+
+| Mode | Focus | Key Modules |
+| :--- | :--- | :--- |
+| `WEB` | Full attack-surface & web recon | Subdomains, ASN/CIDR, `naabu`/`nmap`, `network_enum.py`, `httpx`/`katana`/`gau`, `nuclei`, `nikto`, `sslyze`, `shcheck`, `cors_scanner`, `secrets_and_api.py`, `hacktricks_checks.py`, `advanced_web_checks.py`, `main.go`, `gowitness` |
+| `NET` | External IP service enum (auto-run in `WEB`) | `tools/network_enum.py` (SMTP banner/`VRFY`, SNMPv1 `public`/`private`, SMB null-session, LDAP anon-bind) |
+| `API` | OpenAPI / Postman security audit | Endpoint extraction (`-c`), `nmap --script=vuln`, `nikto`, unauthenticated `200` probe |
+| `CLOUD` | Cloud storage & SaaS exposure | `tools/cloud_recon.py` (AWS S3, Azure Blob, GCP Storage buckets + SaaS CNAME fingerprinting) |
+| `ALL` | Complete pipeline | Runs `API` (when `-c` is set), `WEB`, and `CLOUD` |
+
+<details>
+<summary><strong>View detailed module & tool breakdown</strong></summary>
+
+#### 1. Discovery, DNS & Infra
+- **Subdomains:** `tools/subenum.sh` (`crt.sh`, Certspotter, HackerTarget, RapidDNS, `subfinder`, `sublist3r`, plus `alterx` + `dnsx` when not `--passive`).
+- **Network & Takeovers:** `asnmap`, `mapcidr`, `naabu`, `nmap` (TCP `-sV -sC`, optional UDP `-u`), `wafw00f`, `subzy`.
+- **External IP Services:** `tools/network_enum.py` runs automatically on open ports `25`/`587` (SMTP), `161/udp` (SNMP), `139`/`445` (SMB), and `389`/`636` (LDAP).
+
+#### 2. Web, API, AI & Active Probes
+- **Crawl & Triage:** `httpx`, `katana`, `gau`, plus `gf`-style parameter bucketing (`sqli`, `xss`, `ssrf`, `lfi`, `redirect`, `idor`).
+- **Vulns & Config:** `nuclei` (supports `INTERACTSH_SERVER`), `nikto`, `cmsmap`, `sslyze`, `shcheck.py`, `cors_scanner.py`, `headi`, `ffuf`/`dirsearch` (`-w`).
+- **Secrets & Modern Endpoints:** `tools/secrets_and_api.py` scans JS files for masked secrets and probes GraphQL, OpenAPI/Swagger, `/v1/models`, `/api/tags`, `/mcp`, and `/sse`.
+- **Deep Web & Mail Checks:** `tools/hacktricks_checks.py` (SPF/DMARC/AXFR, `.git`/`.env`/OIDC/Firebase, `X-Forwarded-Host` cache canary, GitHub leaks) and `tools/advanced_web_checks.py` (OAuth `redirect_uri`/`state`, HTTP desync, SSTI & prototype pollution).
+- **SQL Error Probe:** `tools/main.go` tests parameterized URLs with baseline diffing and DB error signatures.
+- **Visual Triage:** `gowitness` captures screenshots of live URLs into `screenshots-<domain>/`.
+
+</details>
+
+---
+
+## Usage & Configuration
 
 ```bash
 sudo ./parrot-recon.sh -d <domain> -t <WEB|API|CLOUD|ALL> [options]
 ```
 
+### Core Flags
+
 | Flag | Description | Default |
 | :--- | :--- | :--- |
-| `-d` | Target domain (valid hostname). Required unless `-l` is given. | - |
-| `-l` | Target list file (one domain per line). | - |
-| `-t` | Scan type: `WEB`, `API`, `CLOUD`, or `ALL` (case-insensitive). **Required.** | - |
-| `-w` | Wordlist path for content discovery (`ffuf` / `dirsearch`). | - |
-| `-c` | API collection file (`.json` Postman or `.yaml`/`.yml` OpenAPI). **Required for `API`.** | - |
-| `-m` | Recipient email address for SMTP completion notification. | `$MAIL_TO` |
-| `-s` | Start the local results web dashboard & WebDAV server on completion. | Off |
-| `-p` | Listening port for the results server. | `8098` |
-| `-u` | Enable Nmap UDP top-100 port scan. | Off |
-| `-O`, `--owasp` | Enable OWASP active suite (`Injectus`, `XSRFProbe`, `FDsploit`, `jwt_tool`). | Off |
-| `-o` | Custom output directory. | `results/` |
-| `-e` | Out-of-scope exclusion file (domains/hosts/IPs). | - |
-| `-H` | Custom HTTP header (repeatable) for `httpx`/`katana`/`nuclei`/`ffuf`. | - |
-| `-x` | HTTP/SOCKS5 proxy URL for web scanners. | - |
-| `-R`, `-rl` | Global rate limit (requests/sec for `naabu`/`httpx`/`katana`/`nuclei`/`ffuf`). | - |
-| `-T`, `--threads <n>` | Concurrency / thread count for scanners. | `10` (or `$RECON_THREADS`) |
-| `--config <file>` | Load environment/settings from a custom config file. | `parrot-recon.cfg` (if present) |
-| `--passive` | Passive OSINT mode only (zero active probes sent to the target). | Off |
-| `-D`, `--diff` | Compare current scan results against a previous baseline (`--diff` in `export_reports.py`). | - |
-| `-r` | Resume mode (skip steps with existing non-empty output). | Off |
-| `-h` | Show help and exit. | - |
+| `-d <domain>` / `-l <file>` | Target domain or file of domains | - |
+| `-t <mode>` | `WEB`, `API`, `CLOUD`, or `ALL` (**required**) | - |
+| `-w <wordlist>` | Wordlist for `ffuf` / `dirsearch` | - |
+| `-c <collection>` | OpenAPI (`.yaml`/`.yml`) or Postman (`.json`) file for `API` | - |
+| `-s` / `-p <port>` | Launch results dashboard & WebDAV server | Off / `8098` |
+| `-T, --threads <n>` | Concurrent threads/workers | `10` |
+| `--passive` | Passive OSINT only (zero active target traffic) | Off |
+| `--config <file>` | Load settings from a config file | `parrot-recon.cfg` |
+| `-D, --diff <file>` | Diff findings against a previous `*-findings.json` | - |
+| `-r` | Resume mode (skip steps with existing output) | Off |
 
----
+<details>
+<summary><strong>All flags & environment variables (<code>parrot-recon.cfg.example</code>)</strong></summary>
 
-## Environment Variables
+#### Additional Flags
+| Flag | Description |
+| :--- | :--- |
+| `-u` | Enable Nmap UDP top-100 port scan |
+| `-O`, `--owasp` | Enable OWASP active suite (`Injectus`, `XSRFProbe`, `FDsploit`, `jwt_tool`) |
+| `-o <dir>` | Custom output directory (default: `results/`) |
+| `-e <file>` | Out-of-scope exclusion file (domains/hosts/IPs) |
+| `-H <header>` | Custom HTTP header (repeatable) |
+| `-x <proxy>` | HTTP/SOCKS5 proxy URL |
+| `-R, -rl <n>` | Global rate limit (requests/sec) |
+| `-m <email>` | Recipient email for SMTP completion alert |
+| `-h` | Show help and exit |
+
+#### Environment / Config Variables
+Copy `parrot-recon.cfg.example` to `parrot-recon.cfg` (auto-loaded on startup) or export:
 
 | Variable | Description |
 | :--- | :--- |
-| `SMTP_HOST` | SMTP server hostname (any standard SMTP server). |
-| `SMTP_PORT` | SMTP server port (default: `587`). |
-| `SMTP_USER` | SMTP username (optional, for authenticated relays). |
-| `SMTP_PASS` | SMTP password (optional). |
-| `SMTP_FROM` | Custom `From` header (default: `Parrot Recon <recon@<domain>>`). |
-| `SMTP_TLS` | TLS mode: `starttls` (default), `ssl`, `none`, or `auto`. |
-| `MAIL_TO` | Default recipient email address if `-m` is omitted. |
-| `RECON_PORT` | Default listening port for `serve_results.py` (default: `8098`). |
-| `RECON_THREADS` | Default concurrency / thread count if `-T` / `--threads` is omitted (default: `10`). |
-| `PASSIVE_ONLY` | Set to `1` to enable `--passive` mode by default. |
-| `INTERACTSH_SERVER` | Out-of-band `interactsh` server URL passed to `nuclei -is`. |
-| `GITHUB_TOKEN` | GitHub PAT for optional public code leak search in `tools/hacktricks_checks.py`. |
-| `RECON_HEADERS` | Newline/semicolon-separated default HTTP headers for probes. |
-| `RECON_SERVER_TOKEN` | Optional authentication token for `serve_results.py` (`Authorization: Bearer <token>` or `?token=`). |
-| `SLACK_WEBHOOK_URL` | Slack incoming webhook URL for scan completion alerts. |
-| `DISCORD_WEBHOOK_URL` | Discord webhook URL for scan completion alerts. |
-| `CMSMAP_FULL` | Set to `1` to enable `cmsmap` full scan mode (`-F`). |
-| `OWASP_ENABLED` | Set to `1` to enable the OWASP active suite (`-O`/`--owasp`). |
-| `RECON_JWT` | JWT token for `jwt_tool.py` when `-O`/`--owasp` is enabled. |
-| `DORK_DELAY` | Delay in seconds between OSINT dorking requests. |
+| `RECON_THREADS` / `PASSIVE_ONLY` | Default thread count (`10`) and passive mode (`1`) |
+| `INTERACTSH_SERVER` | Out-of-band `interactsh` URL passed to `nuclei -is` |
+| `GITHUB_TOKEN` | GitHub PAT for optional public code leak search |
+| `RECON_HEADERS` / `RECON_JWT` | Default headers and JWT for `jwt_tool.py` |
+| `RECON_PORT` / `RECON_SERVER_TOKEN` | Dashboard port (`8098`) and optional Bearer/`?token=` auth |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`, `SMTP_TLS`, `MAIL_TO` | SMTP alert configuration |
+| `SLACK_WEBHOOK_URL` / `DISCORD_WEBHOOK_URL` | Webhook notifications on scan completion |
+| `CMSMAP_FULL` / `OWASP_ENABLED` / `DORK_DELAY` | Tool toggles and OSINT dork delay |
+
+</details>
 
 ---
 
-## Results Dashboard & WebDAV
+## Dashboard & Outputs
 
-Every run writes raw tool outputs plus an executive report (`<domain>-summary.md` and `<domain>-summary.html`) into `results/`. Passing `-s` launches `webdav/serve_results.py`:
+Every scan writes raw artifacts, normalized `<domain>-findings.{json,sarif}`, and executive `<domain>-summary.{md,html}` reports into `results/`.
+
+Launch the local dashboard & WebDAV explorer manually anytime (or pass `-s`):
 
 ```bash
 python3 webdav/serve_results.py --dir results --port 8098
 ```
 
-- Binds to `127.0.0.1` by default for local-only access (override with `--host` / `RECON_HOST`). Set `RECON_SERVER_TOKEN` (or `--token`) to require token authentication.
-- Browse and search all scan artifacts in a dark-mode web UI.
-- Mount `results/` remotely over WebDAV for collaborative triage.
+- Binds to `127.0.0.1` by default (`--host` to override; set `RECON_SERVER_TOKEN` to require auth).
+- Includes a dark-mode artifact browser, screenshot gallery (`screenshots-<domain>/`), and WebDAV mount support.
 
----
-
-## Output
-
-Everything lands in `results/`, named after the target:
+<details>
+<summary><strong>View full <code>results/</code> output tree</strong></summary>
 
 ```
 results/
-├── <domain>-summary.md                  Executive Markdown summary report
-├── <domain>-summary.html                Executive HTML summary dashboard
-├── <domain>-tcp-scan.{nmap,gnmap,xml}   Nmap TCP scan
-├── <domain>-udp-scan.{nmap,gnmap,xml}   Nmap UDP scan (when -u is passed)
-├── <domain>-dork.txt                    Dork report
-├── <domain>-dork-urls.txt               Bare URL list from the dork
-├── <domain>-sqlerror-probe.txt          SQL error probe
-├── <domain>-sslyze-{regular,heartbleed,robot}.txt
-├── <domain>-shcheck.txt                 Security headers
-├── <domain>-cors.csv                    CORS findings
-├── <domain>-content-discovery.json      ffuf (only with -w)
-├── <domain>-api-urls.txt                URLs pulled from the collection
-├── <domain>-api-authcheck.txt           Unauthenticated-access results
-├── <domain>-asnmap.txt                  ASN/CIDR mapping (asnmap)
-├── <domain>-cloud.{txt,json}            Cloud bucket & SaaS DNS findings (-t CLOUD / ALL)
-├── <domain>-secrets.{txt,json}          Masked JS/HTML secret findings
-├── <domain>-api-ai.{txt,json}           GraphQL, OpenAPI/Swagger & AI/LLM/MCP probes
-├── <domain>-hacktricks.{txt,json}       DNS/SPF/DMARC/AXFR, sensitive files, cache canary & GitHub leaks
+├── <domain>-summary.{md,html}                        Executive reports
+├── <domain>-findings.{json,sarif}                    Normalized JSON & SARIF v2.1.0
+├── <domain>-diff.{json,md}                           Delta report (--diff)
+├── subdomains-<domain>.txt                           Discovered & permuted subdomains
+├── <domain>-asnmap.txt                               ASN/CIDR mapping
+├── <domain>-tcp-scan.{nmap,gnmap,xml}                Nmap TCP scan
+├── <domain>-udp-scan.{nmap,gnmap,xml}                Nmap UDP scan (-u)
+├── <domain>-net-services.{txt,json}                  SMTP/SNMP/SMB/LDAP findings
+├── <domain>-httpx.txt                                Live HTTP probe results
+├── <domain>-crawl-urls.txt                           Crawled URLs (katana + gau)
 ├── <domain>-params-{sqli,xss,ssrf,lfi,redirect,idor}.txt
-├── <domain>-advanced-web.{txt,json}     OAuth/OIDC, HTTP desync, SSTI & prototype pollution probes
-├── <domain>-net-services.{txt,json}     External IP service enum (SMTP, SNMP, SMB, LDAP)
-├── <domain>-findings.{json,sarif}       Normalized JSON & SARIF v2.1.0 reports
-├── <domain>-diff.{json,md}              Delta report when --diff is used
-├── screenshots-<domain>/                Web screenshots (gowitness)
-├── nikto-<domain>.txt
-├── nikto-api-<host>.txt
-├── nmap-api-vuln-<host>.{nmap,gnmap,xml}
-├── nuclei-<domain>.txt
-├── subdomains-<domain>.txt
-├── takeover-<domain>.txt                Subdomain takeover findings (subzy)
-├── wafw00f-<domain>.txt
-├── cmsenum-<domain>.txt
-└── headi-<domain>.txt
+├── <domain>-secrets.{txt,json}                       Masked JS/HTML secret findings
+├── <domain>-api-ai.{txt,json}                        GraphQL, OpenAPI & AI/LLM/MCP probes
+├── <domain>-hacktricks.{txt,json}                    DNS/SPF/DMARC/AXFR, sensitive files & cache probes
+├── <domain>-advanced-web.{txt,json}                  OAuth/OIDC, desync, SSTI & proto pollution
+├── <domain>-sqlerror-probe.txt                       SQL error probe results
+├── screenshots-<domain>/                             gowitness screenshots
+├── <domain>-cloud.{txt,json}                         Cloud bucket & SaaS DNS findings
+├── <domain>-sslyze-{regular,heartbleed,robot}.txt    TLS audit
+├── <domain>-shcheck.txt / <domain>-cors.csv          Security headers & CORS
+├── nuclei-<domain>.txt / nikto-<domain>.txt          Vulnerability scan outputs
+├── takeover-<domain>.txt / wafw00f-<domain>.txt      Subdomain takeover & WAF
+└── <domain>-api-urls.txt / <domain>-api-authcheck.txt
 ```
 
----
-
-## Behaviour & Requirements
-
-- **Automatic permission fix:** When run via `sudo`, Parrot Recon automatically reassigns ownership of `results/` to `$SUDO_USER`.
-- **Resilient execution:** A missing tool skips its step; a failing tool is reported under Failed/Skipped in the closing summary without aborting the rest of the run.
-- **Scheme resolved once:** Resolves `https://` (falling back to `http://`) once and reuses it across all steps.
-- **Dorking & Subdomains:** `tools/dork.sh` queries Mojeek and DuckDuckGo (`DORK_DELAY=<seconds>`); `tools/subenum.sh` aggregates `crt.sh`, Certspotter, HackerTarget, RapidDNS, `subfinder`, and `sublist3r`.
-- **Gotchas:** `nikto` requires `XML::Writer` (`perl-xml-writer` / `libxml-writer-perl`); `cmsmap` writes to its `site-packages` data dir (requiring root) and skips `-F` unless `CMSMAP_FULL=1`.
+</details>
 
 ---
 
-## Contributing
+## Contributing & License
 
-Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, test commands, and pull request guidelines.
-
----
-
-## License
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, test commands (`python3 -m unittest discover -s tests -v`), and PR guidelines.
 
 Licensed under the [MIT License](LICENSE).
