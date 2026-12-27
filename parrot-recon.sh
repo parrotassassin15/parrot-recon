@@ -147,10 +147,13 @@ usage() {
     echo "  -h               Show this help menu"
     format_newline
     echo "Environment Variables:"
-    echo "  MAILGUN_API_KEY  Mailgun Private API Key"
-    echo "  MAILGUN_DOMAIN   Mailgun Sending Domain"
-    echo "  MAILGUN_TO       Default recipient email"
-    echo "  MAILGUN_REGION   Mailgun API region: 'us' (default) or 'eu'"
+    echo "  SMTP_HOST        SMTP server hostname (any standard SMTP server)"
+    echo "  SMTP_PORT        SMTP port (default: 587)"
+    echo "  SMTP_USER        SMTP username (optional)"
+    echo "  SMTP_PASS        SMTP password (optional)"
+    echo "  SMTP_FROM        Sender email address"
+    echo "  SMTP_TLS         TLS mode: starttls (default), ssl, none, auto"
+    echo "  MAIL_TO          Default recipient email"
     echo "  RECON_PORT       Default port for results web server (default: 8098)"
     echo "  CMSMAP_FULL      Set to 1 to enable cmsmap fullscan (-F)"
     exit 0
@@ -626,25 +629,25 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# Mailgun Notification Dispatcher
+# Email Notification Dispatcher (SMTP or optional Mailgun)
 # ---------------------------------------------------------------------------
 dispatch_email() {
-    local recipient="${mail_recipient:-${MAILGUN_TO:-}}"
+    local recipient="${mail_recipient:-${MAIL_TO:-${MAILGUN_TO:-}}}"
     if [ -z "$recipient" ]; then
         return 0
     fi
 
     format_newline
-    step "Dispatching Scan Completion Email via Mailgun"
-    if [ -z "${MAILGUN_API_KEY:-}" ] || [ -z "${MAILGUN_DOMAIN:-}" ]; then
-        warn "Mailgun notifications requested for '$recipient', but MAILGUN_API_KEY or MAILGUN_DOMAIN is unset."
-        warn "Export these environment variables to activate automated email delivery."
-        skipped_steps+=("Mailgun notification (missing credentials)")
+    step "Dispatching Scan Completion Email"
+    if [ -z "${SMTP_HOST:-}" ] && { [ -z "${MAILGUN_API_KEY:-}" ] || [ -z "${MAILGUN_DOMAIN:-}" ]; }; then
+        warn "Email notifications requested for '$recipient', but SMTP_HOST (or MAILGUN_API_KEY + MAILGUN_DOMAIN) is unset."
+        warn "Export SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS to activate automated email delivery."
+        skipped_steps+=("Email notification (missing SMTP config)")
         return 0
     fi
 
-    if require_tool python3 "Mailgun email dispatcher"; then
-        run_step "Mailgun notification" \
+    if require_tool python3 "Email dispatcher"; then
+        run_step "Email notification" \
             python3 "$working_dir/mailserver/sendemail.py" \
                 -d "$domain" \
                 -t "$type" \

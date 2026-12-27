@@ -117,7 +117,7 @@ sudo ./parrot-recon.sh -d <domain> -t <WEB|API|ALL> [options]
 | `-t` | Scan type: `WEB`, `API`, or `ALL` (case-insensitive). **Required.** | — |
 | `-w` | Wordlist path for content discovery (`ffuf` / `dirsearch`). | — |
 | `-c` | API collection file (`.json` Postman or `.yaml`/`.yml` OpenAPI). **Required for `API`.** | — |
-| `-m` | Recipient email address for Mailgun completion notification. | `$MAILGUN_TO` |
+| `-m` | Recipient email address for SMTP completion notification. | `$MAIL_TO` |
 | `-s` | Start the local results web dashboard & WebDAV server on completion. | Off |
 | `-p` | Listening port for the results server. | `8098` |
 | `-u` | Enable Nmap UDP top-100 port scan. | Off |
@@ -130,11 +130,13 @@ sudo ./parrot-recon.sh -d <domain> -t <WEB|API|ALL> [options]
 
 | Variable | Description |
 | :--- | :--- |
-| `MAILGUN_API_KEY` | Mailgun Private API Key for completion notifications. |
-| `MAILGUN_DOMAIN` | Mailgun sending domain (e.g. `mg.yourdomain.com`). |
-| `MAILGUN_TO` | Default recipient email address if `-m` is omitted. |
-| `MAILGUN_FROM` | Custom `From` header (default: `Parrot Recon <recon@<domain>>`). |
-| `MAILGUN_REGION` | Mailgun API region: `us` (default) or `eu`. |
+| `SMTP_HOST` | SMTP server hostname (any standard SMTP server). |
+| `SMTP_PORT` | SMTP server port (default: `587`). |
+| `SMTP_USER` | SMTP username (optional, for authenticated relays). |
+| `SMTP_PASS` | SMTP password (optional). |
+| `SMTP_FROM` | Custom `From` header (default: `Parrot Recon <recon@<domain>>`). |
+| `SMTP_TLS` | TLS mode: `starttls` (default), `ssl`, `none`, or `auto`. |
+| `MAIL_TO` | Default recipient email address if `-m` is omitted. |
 | `RECON_PORT` | Default listening port for `serve_results.py` (default: `8098`). |
 | `CMSMAP_FULL` | Set to `1` to enable `cmsmap` full scan mode (`-F`). |
 | `DORK_DELAY` | Delay in seconds between OSINT dorking requests. |
@@ -201,7 +203,7 @@ results/
 Tracked in [GitHub Issues](https://github.com/parrotassassin15/parrot-recon/issues):
 
 ### Phase 1: Completed & Integrated
-- [x] **Completion email via Mailgun** (`-m <email>` or `MAILGUN_TO`, with executive stats & report attachments).
+- [x] **Completion email via any SMTP server** (`-m <email>` or `MAIL_TO`, with executive stats & report attachments; optional Mailgun fallback).
 - [x] **Local web server & WebDAV explorer** (`-s` flag, `webdav/serve_results.py` with dark-mode web preview & JSON API).
 - [x] **Consolidated executive summary generation** (`<domain>-summary.md` and HTML dashboard).
 - [x] **UDP Port Scanning option** (`-u` flag for top 100 UDP services).
