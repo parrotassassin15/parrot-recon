@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.png" alt="Parrot Recon — Bug Bounty Recon Automation" width="520" />
+  <img src="docs/logo.png" alt="Parrot Recon - Bug Bounty Recon Automation" width="520" />
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 </p>
 
 > [!WARNING]
-> **Authorized Testing Only.** Parrot Recon is intentionally loud and designed for bug bounty programs and authorized attack-surface assessments—not stealthy red-team engagements. Only run it against targets where you have explicit permission.
+> **Authorized Testing Only.** Parrot Recon is intentionally loud and designed for bug bounty programs and authorized attack-surface assessments, not stealthy red-team engagements. Only run it against targets where you have explicit permission.
 
 ---
 
@@ -119,25 +119,25 @@ sudo ./parrot-recon.sh -d <domain> -t <WEB|API|CLOUD|ALL> [options]
 
 | Flag | Description | Default |
 | :--- | :--- | :--- |
-| `-d` | Target domain (valid hostname). Required unless `-l` is given. | — |
-| `-l` | Target list file (one domain per line). | — |
-| `-t` | Scan type: `WEB`, `API`, `CLOUD`, or `ALL` (case-insensitive). **Required.** | — |
-| `-w` | Wordlist path for content discovery (`ffuf` / `dirsearch`). | — |
-| `-c` | API collection file (`.json` Postman or `.yaml`/`.yml` OpenAPI). **Required for `API`.** | — |
+| `-d` | Target domain (valid hostname). Required unless `-l` is given. | - |
+| `-l` | Target list file (one domain per line). | - |
+| `-t` | Scan type: `WEB`, `API`, `CLOUD`, or `ALL` (case-insensitive). **Required.** | - |
+| `-w` | Wordlist path for content discovery (`ffuf` / `dirsearch`). | - |
+| `-c` | API collection file (`.json` Postman or `.yaml`/`.yml` OpenAPI). **Required for `API`.** | - |
 | `-m` | Recipient email address for SMTP completion notification. | `$MAIL_TO` |
 | `-s` | Start the local results web dashboard & WebDAV server on completion. | Off |
 | `-p` | Listening port for the results server. | `8098` |
 | `-u` | Enable Nmap UDP top-100 port scan. | Off |
 | `-O`, `--owasp` | Enable OWASP active suite (`Injectus`, `XSRFProbe`, `FDsploit`, `jwt_tool`). | Off |
 | `-o` | Custom output directory. | `results/` |
-| `-e` | Out-of-scope exclusion file (domains/hosts/IPs). | — |
-| `-H` | Custom HTTP header (repeatable) for `httpx`/`katana`/`nuclei`/`ffuf`. | — |
-| `-x` | HTTP/SOCKS5 proxy URL for web scanners. | — |
-| `-R`, `-rl` | Global rate limit (requests/sec for `naabu`/`httpx`/`katana`/`nuclei`/`ffuf`). | — |
+| `-e` | Out-of-scope exclusion file (domains/hosts/IPs). | - |
+| `-H` | Custom HTTP header (repeatable) for `httpx`/`katana`/`nuclei`/`ffuf`. | - |
+| `-x` | HTTP/SOCKS5 proxy URL for web scanners. | - |
+| `-R`, `-rl` | Global rate limit (requests/sec for `naabu`/`httpx`/`katana`/`nuclei`/`ffuf`). | - |
 | `-T`, `--threads <n>` | Concurrency / thread count for scanners. | `10` (or `$RECON_THREADS`) |
-| `-D`, `--diff` | Compare current scan results against a previous baseline (`--diff` in `export_reports.py`). | — |
+| `-D`, `--diff` | Compare current scan results against a previous baseline (`--diff` in `export_reports.py`). | - |
 | `-r` | Resume mode (skip steps with existing non-empty output). | Off |
-| `-h` | Show help and exit. | — |
+| `-h` | Show help and exit. | - |
 
 ---
 
