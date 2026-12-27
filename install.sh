@@ -397,7 +397,11 @@ install_trufflehog_if_missing() {
 
 install_cloud_enum_if_missing() {
   clone_or_check_repo "cloud_enum" "https://github.com/initstring/cloud_enum.git" "$tools_dir/cloud_enum"
-  install_requirements_if_missing "cloud_enum" "$tools_dir/cloud_enum/requirements.txt"
+  if [ -f "$tools_dir/cloud_enum/pyproject.toml" ] || [ -f "$tools_dir/cloud_enum/setup.py" ]; then
+    install_pip_pkg_if_missing "cloud_enum" "$tools_dir/cloud_enum"
+  else
+    install_requirements_if_missing "cloud_enum" "$tools_dir/cloud_enum/requirements.txt"
+  fi
 
   if command -v cloud_enum >/dev/null 2>&1 || [ -x /usr/local/bin/cloud_enum ]; then
     record_already "tool:cloud_enum"
