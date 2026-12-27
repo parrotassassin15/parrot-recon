@@ -42,6 +42,10 @@ jobs:
         run: |
           python3 -m py_compile webdav/serve_results.py mailserver/sendemail.py tools/*.py
 
+      - name: Run Python unit tests
+        run: |
+          python3 -m unittest discover -s tests -v
+
       - name: Run go vet in tools/
         working-directory: tools
         run: go vet ./...

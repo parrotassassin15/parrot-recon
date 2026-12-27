@@ -55,6 +55,7 @@ exclude_file=""
 declare -a http_headers=()
 proxy_url=""
 resume_mode=0
+diff_file=""
 
 scan_start_time=$(date +%s)
 scan_start_date=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
@@ -178,6 +179,17 @@ run_sslyze() {
     return 1
 }
 
+# Escape HTML special characters for safe interpolation into HTML reports
+html_escape() {
+    local s=$1
+    s=${s//&/&amp;}
+    s=${s//</&lt;}
+    s=${s//>/&gt;}
+    s=${s//\"/&quot;}
+    s=${s//\'/&#39;}
+    printf '%s' "$s"
+}
+
 # Usage function
 usage() {
     format_newline
@@ -203,6 +215,7 @@ usage() {
     echo "  -H <header>      Custom HTTP header (repeatable; passed to httpx/katana/nuclei/ffuf)"
     echo "  -x <proxy_url>   HTTP/SOCKS5 proxy URL (passed to httpx/katana/nuclei/ffuf)"
     echo "  -R, -rl <n>      Global rate limit (requests/sec for naabu/httpx/katana/nuclei/ffuf)"
+    echo "  -D, --diff <f>   Baseline findings JSON to diff against in export_reports.py"
     echo "  -r               Resume mode (skip steps with non-empty output in results dir)"
     echo "  -h               Show this help menu"
     format_newline
@@ -214,8 +227,11 @@ usage() {
     echo "  SMTP_FROM        Sender email address"
     echo "  SMTP_TLS         TLS mode: starttls (default), ssl, none, auto"
     echo "  MAIL_TO          Default recipient email"
-    echo "  RECON_PORT       Default port for results web server (default: 8098)"
-    echo "  CMSMAP_FULL      Set to 1 to enable cmsmap fullscan (-F)"
+    echo "  SLACK_WEBHOOK_URL    Slack incoming webhook URL for completion notifications"
+    echo "  DISCORD_WEBHOOK_URL  Discord webhook URL for completion notifications"
+    echo "  RECON_PORT           Default port for results web server (default: 8098)"
+    echo "  RECON_SERVER_TOKEN   Bearer/Basic auth token for results web server"
+    echo "  CMSMAP_FULL          Set to 1 to enable cmsmap fullscan (-F)"
     exit 0
 }
 
@@ -290,37 +306,60 @@ api_scan() {
     fi
     ok "URLs extracted and saved to: $api_urls"
 
-    # unique hostnames for host-level scans
-    local api_hosts=$tmp_dir/api-hosts.txt
-    awk -F/ '{print $3}' "$api_urls" | cut -d: -f1 | sort -u > "$api_hosts"
-    info "$(wc -l < "$api_urls") URL(s) across $(wc -l < "$api_hosts") host(s)"
+    # unique (scheme, host, port) targets for host-level scans
+    local api_targets=$tmp_dir/api-targets.txt
+    awk '
+    /^[[:space:]]*$/ { next }
+    {
+        url = $0
+        scheme = "http"
+        if (url ~ /^https:\/\//) scheme = "https"
+        sub(/^https?:\/\//, "", url)
+        sub(/[\/?#].*$/, "", url)
+        sub(/^.*@/, "", url)
+        host = url
+        port = (scheme == "https") ? "443" : "80"
+        if (url ~ /^\[.*\]:[0-9]+$/) {
+            host = url; sub(/\]:[0-9]+$/, "]", host)
+            port = url; sub(/^.*\]:/, "", port)
+        } else if (url ~ /^\[.*\]$/) {
+            host = url
+        } else if (url ~ /:[0-9]+$/) {
+            host = url; sub(/:[0-9]+$/, "", host)
+            port = url; sub(/^.*:/, "", port)
+        }
+        if (host != "") print scheme, host, port
+    }' "$api_urls" | sort -u > "$api_targets"
+    info "$(wc -l < "$api_urls") URL(s) across $(wc -l < "$api_targets") target(s)"
 
     local scanned
     if require_tool nmap "Nmap API vuln scan"; then
         step "Starting Nmap Script Vuln Enumeration on API Endpoints"
         scanned=0
-        while read -r api_host; do
+        while read -r api_scheme api_host api_port; do
             [ -n "$api_host" ] || continue
-            run_step "Nmap vuln scan ($api_host)" \
-                nmap -sV -sC -p 443 --script=vuln -oA "$results_dir/nmap-api-vuln-$api_host" "$api_host" \
+            run_step "Nmap vuln scan ($api_host:$api_port)" \
+                nmap -sV -sC -p "$api_port" --script=vuln -oA "$results_dir/nmap-api-vuln-${api_host}-${api_port}" "$api_host" \
                 && scanned=$((scanned + 1))
-        done < "$api_hosts"
+        done < "$api_targets"
         [ "$scanned" -gt 0 ] \
-            && ok "Nmap Script Vuln Enumeration Saved To: $results_dir/nmap-api-vuln-<host>.* ($scanned host(s))"
+            && ok "Nmap Script Vuln Enumeration Saved To: $results_dir/nmap-api-vuln-<host>-<port>.* ($scanned target(s))"
     fi
 
     if require_tool nikto "Nikto API scan"; then
         step "Starting Nikto Scan for API"
         scanned=0
-        while read -r api_host; do
+        while read -r api_scheme api_host api_port; do
             [ -n "$api_host" ] || continue
-            rm -f "$results_dir/nikto-api-$api_host.txt"
-            run_step "Nikto ($api_host)" \
-                nikto -h "$api_host" -Format txt -o "$results_dir/nikto-api-$api_host" \
+            rm -f "$results_dir/nikto-api-${api_host}-${api_port}.txt"
+            local -a nikto_args=(-h "$api_host" -p "$api_port" -Format txt -o "$results_dir/nikto-api-${api_host}-${api_port}")
+            [ "$api_scheme" = "https" ] && nikto_args+=(-ssl)
+            run_step "Nikto ($api_host:$api_port)" \
+                nikto "${nikto_args[@]}" \
                 && scanned=$((scanned + 1))
-        done < "$api_hosts"
+        done < "$api_targets"
         [ "$scanned" -gt 0 ] \
-            && ok "Nikto Scan Saved To: $results_dir/nikto-api-<host>.txt ($scanned host(s))"
+            && ok "Nikto Scan Saved To: $results_dir/nikto-api-<host>-<port>.txt ($scanned target(s))"
     fi
 
     if require_tool curl "Authentication bypass check"; then
@@ -330,6 +369,15 @@ api_scan() {
         echo "----------------- Results -------------------"
         while read -r api_url; do
             [ -n "$api_url" ] || continue
+            local url_path
+            url_path=$(printf '%s' "$api_url" | sed -E 's#^https?://[^/]+##; s/[?#].*$//')
+            case "$url_path" in
+                /health|/health/*|/healthz|/healthz/*|/ready|/ready/*|/ping|/ping/*|/swagger|/swagger/*|/openapi|/openapi/*|/openapi.json|/openapi.yaml|/docs|/docs/*|/robots.txt)
+                    info "Skipping public/health endpoint -> $api_url"
+                    echo "$api_url - skipped (public/health endpoint)" >> "$authfile"
+                    continue
+                    ;;
+            esac
             local response
             response=$(curl -s -k -m 20 -o /dev/null -w "%{http_code}" "$api_url")
             echo "$api_url - $response" | tee -a "$authfile"
@@ -395,11 +443,28 @@ web_scan() {
         fi
     fi
 
+    local dork_pid="" dork_rc_file="$tmp_dir/dork.rc" dork_log="$tmp_dir/dork.log"
     if require_tool lynx "URL DORK scan"; then
         if ! should_skip_resume "URL DORK scan" "$results_dir/$domain-dork.txt"; then
-            step "Starting URL DORK Scan"
-            run_step "URL dork scan" bash "$tools_dir/dork.sh" "$domain" "$results_dir/$domain-dork.txt" \
-                && saved "URL DORK Scan Saved To: $results_dir/$domain-dork.txt" "$results_dir/$domain-dork.txt"
+            step "Starting URL DORK Scan (background)"
+            (
+                bash "$tools_dir/dork.sh" "$domain" "$results_dir/$domain-dork.txt" >"$dork_log" 2>&1
+                echo $? > "$dork_rc_file"
+            ) &
+            dork_pid=$!
+        fi
+    fi
+
+    local sub_file=$results_dir/subdomains-$domain.txt
+    local sub_pid="" sub_rc_file="$tmp_dir/subenum.rc" sub_log="$tmp_dir/subenum.log"
+    if require_tool curl "Subdomain enumeration"; then
+        if ! should_skip_resume "Subdomain enumeration" "$sub_file"; then
+            step "Starting Subdomain Enumeration (background)"
+            (
+                bash "$tools_dir/subenum.sh" "$domain" "$sub_file" >"$sub_log" 2>&1
+                echo $? > "$sub_rc_file"
+            ) &
+            sub_pid=$!
         fi
     fi
 
@@ -454,24 +519,41 @@ web_scan() {
         fi
     fi
 
-    local sub_file=$results_dir/subdomains-$domain.txt
-    if require_tool curl "Subdomain enumeration"; then
-        if ! should_skip_resume "Subdomain enumeration" "$sub_file"; then
-            step "Starting Subdomain Enumeration"
-            run_step "subdomain enumeration" \
-                bash "$tools_dir/subenum.sh" "$domain" "$sub_file" \
-                && saved "Subdomains Saved To: $sub_file" "$sub_file"
+    if [ -n "$dork_pid" ]; then
+        wait "$dork_pid" || true
+        local dork_rc=1
+        [ -s "$dork_rc_file" ] && dork_rc=$(cat "$dork_rc_file")
+        if [ "$dork_rc" -eq 0 ]; then
+            saved "URL DORK Scan Saved To: $results_dir/$domain-dork.txt" "$results_dir/$domain-dork.txt"
+        else
+            [ -s "$dork_log" ] && cat "$dork_log"
+            err "URL dork scan failed (exit $dork_rc)"
+            failed_steps+=("URL dork scan")
         fi
-        filter_excluded_hosts "$sub_file"
+    fi
 
-        # If subdomains were found and subzy is installed, run subdomain takeover detection
-        if [ -s "$sub_file" ] && have subzy; then
-            if ! should_skip_resume "Subdomain takeover (subzy)" "$results_dir/takeover-$domain.txt"; then
-                step "Starting Subdomain Takeover Enumeration (subzy)"
-                run_step "Subdomain takeover" \
-                    subzy run --targets "$sub_file" --hide_fails --verify_ssl > "$results_dir/takeover-$domain.txt" 2>&1 \
-                    && saved "Subdomain Takeover Results Saved To: $results_dir/takeover-$domain.txt" "$results_dir/takeover-$domain.txt"
-            fi
+    if [ -n "$sub_pid" ]; then
+        wait "$sub_pid" || true
+        local sub_rc=1
+        [ -s "$sub_rc_file" ] && sub_rc=$(cat "$sub_rc_file")
+        if [ "$sub_rc" -eq 0 ]; then
+            saved "Subdomains Saved To: $sub_file" "$sub_file"
+        else
+            [ -s "$sub_log" ] && cat "$sub_log"
+            err "subdomain enumeration failed (exit $sub_rc)"
+            failed_steps+=("subdomain enumeration")
+        fi
+    fi
+
+    filter_excluded_hosts "$sub_file"
+
+    # If subdomains were found and subzy is installed, run subdomain takeover detection
+    if [ -s "$sub_file" ] && have subzy; then
+        if ! should_skip_resume "Subdomain takeover (subzy)" "$results_dir/takeover-$domain.txt"; then
+            step "Starting Subdomain Takeover Enumeration (subzy)"
+            run_step "Subdomain takeover" \
+                subzy run --targets "$sub_file" --hide_fails --verify_ssl > "$results_dir/takeover-$domain.txt" 2>&1 \
+                && saved "Subdomain Takeover Results Saved To: $results_dir/takeover-$domain.txt" "$results_dir/takeover-$domain.txt"
         fi
     fi
 
@@ -792,13 +874,25 @@ EOF
         fi
     done
 
+    # Escape dynamic values before HTML interpolation
+    local h_domain h_ip h_type h_scheme h_tcp h_udp h_waf h_cms h_cors
+    h_domain=$(html_escape "$domain")
+    h_ip=$(html_escape "$ip_address")
+    h_type=$(html_escape "$type")
+    h_scheme=$(html_escape "$scheme_display")
+    h_tcp=$(html_escape "$open_tcp_ports")
+    h_udp=$(html_escape "$open_udp_ports")
+    h_waf=$(html_escape "$waf_info")
+    h_cms=$(html_escape "$cms_info")
+    h_cors=$(html_escape "$cors_findings")
+
     # Generate HTML summary
     cat << EOF > "$summary_html"
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Parrot Recon Summary - $domain</title>
+<title>Parrot Recon Summary - $h_domain</title>
 <style>
 body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #0d1117; color: #c9d1d9; padding: 24px; line-height: 1.6; }
 .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 24px; max-width: 900px; margin: 0 auto 20px auto; }
@@ -812,18 +906,18 @@ code { background: #21262d; padding: 2px 6px; border-radius: 4px; font-family: m
 <body>
 <div class="card">
 <h1>🦜 Parrot Recon Executive Summary</h1>
-<p><strong>Target:</strong> <code>$domain</code> (<code>$ip_address</code>) | <strong>Scan Type:</strong> <code>$type</code> | <strong>Duration:</strong> ${scan_duration}s</p>
+<p><strong>Target:</strong> <code>$h_domain</code> (<code>$h_ip</code>) | <strong>Scan Type:</strong> <code>$h_type</code> | <strong>Scheme:</strong> <code>$h_scheme</code> | <strong>Duration:</strong> ${scan_duration}s</p>
 <hr style="border:0; border-top:1px solid #30363d; margin:16px 0;">
 <h2>Findings Overview</h2>
 <table>
 <tr><th>Category</th><th>Finding / Status</th></tr>
 <tr><td>Discovered Subdomains</td><td><strong>$sub_count</strong></td></tr>
-<tr><td>Open TCP Ports</td><td>$open_tcp_ports</td></tr>
-<tr><td>Open UDP Ports</td><td>$open_udp_ports</td></tr>
-<tr><td>WAF / IDS Status</td><td>$waf_info</td></tr>
-<tr><td>CMS Detection</td><td>$cms_info</td></tr>
+<tr><td>Open TCP Ports</td><td>$h_tcp</td></tr>
+<tr><td>Open UDP Ports</td><td>$h_udp</td></tr>
+<tr><td>WAF / IDS Status</td><td>$h_waf</td></tr>
+<tr><td>CMS Detection</td><td>$h_cms</td></tr>
 <tr><td>Nuclei Vulnerability Alerts</td><td><strong>$nuclei_count</strong> ($nuclei_high Critical/High)</td></tr>
-<tr><td>CORS Misconfigurations</td><td>$cors_findings</td></tr>
+<tr><td>CORS Misconfigurations</td><td>$h_cors</td></tr>
 <tr><td>API Endpoints Enumerated</td><td>$api_urls_count</td></tr>
 <tr><td>Unauthenticated API Responses (200)</td><td><strong>$api_auth_bypass</strong></td></tr>
 </table>
@@ -835,7 +929,9 @@ EOF
     ok "Executive summary generated: $summary_md"
 
     if have python3 && [ -f "$working_dir/tools/export_reports.py" ]; then
-        if python3 "$working_dir/tools/export_reports.py" --domain "$domain" --results-dir "$results_dir"; then
+        local -a export_args=(--domain "$domain" --results-dir "$results_dir")
+        [ -n "$diff_file" ] && export_args+=(--diff "$diff_file")
+        if python3 "$working_dir/tools/export_reports.py" "${export_args[@]}"; then
             ok "Structured JSON & SARIF reports generated: $results_dir/$domain-findings.{json,sarif}"
         else
             warn "JSON/SARIF export failed"
@@ -875,6 +971,50 @@ dispatch_email() {
 }
 
 # ---------------------------------------------------------------------------
+# Multi-channel Webhook Dispatcher (Slack / Discord)
+# ---------------------------------------------------------------------------
+dispatch_webhooks() {
+    [ -z "${SLACK_WEBHOOK_URL:-}" ] && [ -z "${DISCORD_WEBHOOK_URL:-}" ] && return 0
+
+    format_newline
+    step "Dispatching Webhook Notifications"
+
+    if ! require_tool curl "Webhook notification"; then
+        return 0
+    fi
+
+    local dur=$(( $(date +%s) - scan_start_time ))
+    local sub_count=0 nuclei_count=0
+    [ -f "$results_dir/subdomains-$domain.txt" ] && sub_count=$(wc -l < "$results_dir/subdomains-$domain.txt" 2>/dev/null || echo "0")
+    [ -f "$results_dir/nuclei-$domain.txt" ] && nuclei_count=$(wc -l < "$results_dir/nuclei-$domain.txt" 2>/dev/null || echo "0")
+
+    local msg="Parrot Recon completed for ${domain} (${type}) in ${dur}s | Subdomains: ${sub_count} | Nuclei alerts: ${nuclei_count} | Failed steps: ${#failed_steps[@]}"
+
+    local slack_payload discord_payload
+    if have python3; then
+        slack_payload=$(python3 -c 'import json, sys; print(json.dumps({"text": sys.argv[1]}))' "$msg")
+        discord_payload=$(python3 -c 'import json, sys; print(json.dumps({"content": sys.argv[1]}))' "$msg")
+    else
+        local esc_msg=${msg//\\/\\\\}
+        esc_msg=${esc_msg//\"/\\\"}
+        slack_payload="{\"text\":\"$esc_msg\"}"
+        discord_payload="{\"content\":\"$esc_msg\"}"
+    fi
+
+    if [ -n "${SLACK_WEBHOOK_URL:-}" ]; then
+        run_step "Slack webhook" \
+            curl -fsS -m 15 -H "Content-Type: application/json" -d "$slack_payload" "$SLACK_WEBHOOK_URL" >/dev/null \
+            && ok "Slack webhook notification dispatched"
+    fi
+
+    if [ -n "${DISCORD_WEBHOOK_URL:-}" ]; then
+        run_step "Discord webhook" \
+            curl -fsS -m 15 -H "Content-Type: application/json" -d "$discord_payload" "$DISCORD_WEBHOOK_URL" >/dev/null \
+            && ok "Discord webhook notification dispatched"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # Local Results Web Server / WebDAV Launcher
 # ---------------------------------------------------------------------------
 launch_server() {
@@ -903,18 +1043,20 @@ fix_permissions() {
 # Entry point
 # ---------------------------------------------------------------------------
 
-# Normalize -rl / --rate-limit / --resume before getopts
+# Normalize -rl / --rate-limit / --resume / --diff before getopts
 normalized_args=()
 for arg in "$@"; do
     case "$arg" in
         -rl|--rate-limit) normalized_args+=("-R") ;;
         --resume)         normalized_args+=("-r") ;;
+        --diff)           normalized_args+=("-D") ;;
+        --diff=*)         normalized_args+=("-D" "${arg#--diff=}") ;;
         *)                normalized_args+=("$arg") ;;
     esac
 done
 set -- "${normalized_args[@]}"
 
-while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:rsuh" opt; do
+while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:D:rsuh" opt; do
     case ${opt} in
         d )
             domain=${OPTARG}
@@ -957,6 +1099,9 @@ while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:rsuh" opt; do
             ;;
         R )
             rate_limit=${OPTARG}
+            ;;
+        D )
+            diff_file=${OPTARG}
             ;;
         r )
             resume_mode=1
@@ -1012,6 +1157,10 @@ if [ -n "$target_list" ]; then
         for h in "${http_headers[@]}"; do child_args+=(-H "$h"); done
         "$0" "${child_args[@]}" || list_rc=1
     done < "$target_list"
+    if have python3 && [ -f "$working_dir/tools/export_reports.py" ]; then
+        python3 "$working_dir/tools/export_reports.py" --aggregate --results-dir "$results_dir" \
+            || warn "Aggregate report export failed"
+    fi
     if [ "$enable_server" -eq 1 ]; then
         start_results_server
     fi
@@ -1115,6 +1264,9 @@ generate_summary
 
 # Dispatch completion email if configured
 dispatch_email
+
+# Dispatch Slack/Discord webhooks if configured
+dispatch_webhooks
 
 # Fix results directory permissions for the non-root sudo caller
 fix_permissions

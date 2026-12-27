@@ -7,6 +7,7 @@ Zero external dependencies required (uses Python standard library).
 """
 
 import argparse
+import hmac
 import html
 import http.server
 import io
@@ -19,7 +20,7 @@ import sys
 import tarfile
 import threading
 import time
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 
 DEFAULT_PORT = 8098
@@ -408,11 +409,21 @@ def render_dashboard_html(results_dir, target_filter=None):
             }});
         }}
 
+        const urlToken = new URLSearchParams(window.location.search).get('token');
+        if (urlToken) {{
+            document.querySelectorAll('a[href^="/raw/"], a[href="/results-archive.tar.gz"]').forEach(a => {{
+                const u = new URL(a.getAttribute('href'), window.location.origin);
+                u.searchParams.set('token', urlToken);
+                a.setAttribute('href', u.pathname + u.search);
+            }});
+        }}
+
         function viewFile(name) {{
             document.getElementById('modalFilename').textContent = name;
             document.getElementById('modalContent').textContent = "Loading file content...";
             document.getElementById('previewModal').style.display = 'block';
-            fetch('/raw/' + encodeURIComponent(name))
+            const rawUrl = '/raw/' + encodeURIComponent(name) + (urlToken ? '?token=' + encodeURIComponent(urlToken) : '');
+            fetch(rawUrl)
                 .then(r => r.text())
                 .then(t => {{
                     document.getElementById('modalContent').textContent = t;
@@ -443,8 +454,44 @@ def render_dashboard_html(results_dir, target_filter=None):
 
 class ResultsHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
     results_dir = "results"
+    auth_token = None
+
+    def _is_authorized(self):
+        if not self.auth_token:
+            return True
+        auth_header = self.headers.get("Authorization", "")
+        if auth_header[:7].lower() == "bearer ":
+            candidate = auth_header[7:].strip()
+            if hmac.compare_digest(candidate, self.auth_token):
+                return True
+        parsed = urlparse(self.path)
+        query_tokens = parse_qs(parsed.query).get("token", [])
+        for candidate in query_tokens:
+            if hmac.compare_digest(candidate, self.auth_token):
+                return True
+        return False
+
+    def _require_auth(self):
+        if self._is_authorized():
+            return True
+        body = b"Unauthorized\n"
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Bearer realm="Parrot Recon"')
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        return False
+
+    def do_HEAD(self):
+        if not self._require_auth():
+            return
+        super().do_HEAD()
 
     def do_OPTIONS(self):
+        if not self._require_auth():
+            return
         # WebDAV options probe response
         self.send_response(200)
         self.send_header("Allow", "GET, HEAD, POST, OPTIONS, PROPFIND")
@@ -454,6 +501,8 @@ class ResultsHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
 
     def do_PROPFIND(self):
+        if not self._require_auth():
+            return
         # Fallback WebDAV PROPFIND response if client mounts via WebDAV
         self.send_response(207, "Multi-Status")
         self.send_header("Content-Type", "application/xml; charset=utf-8")
@@ -475,6 +524,8 @@ class ResultsHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(body_bytes)
 
     def do_GET(self):
+        if not self._require_auth():
+            return
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
 
@@ -592,9 +643,10 @@ class ResultsHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.send_error(404, "Endpoint or file not found")
 
 
-def start_server(host=DEFAULT_HOST, port=DEFAULT_PORT, results_dir="results"):
+def start_server(host=DEFAULT_HOST, port=DEFAULT_PORT, results_dir="results", token=None):
     os.makedirs(results_dir, exist_ok=True)
     ResultsHTTPRequestHandler.results_dir = os.path.abspath(results_dir)
+    ResultsHTTPRequestHandler.auth_token = token or None
 
     # Check if wsgidav is available; if so, notify user
     wsgidav_available = False
@@ -614,6 +666,8 @@ def start_server(host=DEFAULT_HOST, port=DEFAULT_PORT, results_dir="results"):
     print(f"[*] Serving results from: {os.path.abspath(results_dir)}")
     print(f"[+] Web Dashboard:        http://{host}:{port}/")
     print(f"[+] API JSON Feed:        http://{host}:{port}/api/files")
+    if ResultsHTTPRequestHandler.auth_token:
+        print(f"[*] Authentication:       Enabled (Bearer header or ?token=)")
     if wsgidav_available:
         print(f"[+] WebDAV Support:       Enabled (WsgiDAV available)")
     else:
@@ -634,17 +688,18 @@ def main():
     parser.add_argument("-p", "--port", type=int, default=int(os.environ.get("RECON_PORT", DEFAULT_PORT)), help="Port to bind (default: 8098)")
     parser.add_argument("-H", "--host", default=os.environ.get("RECON_HOST", DEFAULT_HOST), help="Host address to bind (default: 127.0.0.1)")
     parser.add_argument("-d", "--dir", default=os.environ.get("RECON_RESULTS_DIR", "results"), help="Results directory (default: results)")
+    parser.add_argument("--token", default=os.environ.get("RECON_SERVER_TOKEN"), help="Optional auth token (env: RECON_SERVER_TOKEN)")
     parser.add_argument("--daemon", action="store_true", help="Run server in background daemon thread")
 
     args = parser.parse_args()
 
     if args.daemon:
-        t = threading.Thread(target=start_server, args=(args.host, args.port, args.dir), daemon=True)
+        t = threading.Thread(target=start_server, args=(args.host, args.port, args.dir, args.token), daemon=True)
         t.start()
         print(f"[+] Daemon started on http://{args.host}:{args.port}/")
         return
 
-    start_server(args.host, args.port, args.dir)
+    start_server(args.host, args.port, args.dir, token=args.token)
 
 
 if __name__ == "__main__":

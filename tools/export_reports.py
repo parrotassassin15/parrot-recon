@@ -415,21 +415,284 @@ def export_reports(domain: str, results_dir: Path) -> tuple[Path, Path]:
     return json_out, sarif_out
 
 
+def aggregate_reports(results_dir: Path) -> tuple[Path, Path]:
+    """Merge all *-findings.json (excluding all-findings.json) into all-findings.json + .sarif."""
+    results_dir.mkdir(parents=True, exist_ok=True)
+    report_paths = sorted(
+        p for p in results_dir.glob("*-findings.json")
+        if p.is_file() and p.name != "all-findings.json"
+    )
+
+    targets: list[str] = []
+    all_subdomains: list[str] = []
+    all_live_urls: list[str] = []
+    all_open_ports: list[dict[str, Any]] = []
+    seen_ports: set[tuple[Any, Any, str, str]] = set()
+    all_findings: list[dict[str, str]] = []
+    seen_findings: set[tuple[str, str, str, str, str]] = set()
+    total_crawl_urls_count = 0
+
+    for path in report_paths:
+        with path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        target = data.get("target")
+        if isinstance(target, str) and target and target not in targets:
+            targets.append(target)
+
+        assets = data.get("assets", {})
+        all_subdomains.extend(assets.get("subdomains", []))
+        all_live_urls.extend(assets.get("live_urls", []))
+        for port_entry in assets.get("open_ports", []):
+            key = (
+                port_entry.get("port"),
+                port_entry.get("protocol"),
+                str(port_entry.get("service", "")),
+                str(port_entry.get("detail", "")),
+            )
+            if key not in seen_ports:
+                seen_ports.add(key)
+                all_open_ports.append(port_entry)
+
+        total_crawl_urls_count += int(data.get("summary", {}).get("crawl_urls_count", 0) or 0)
+
+        for finding in data.get("findings", []):
+            fkey = (
+                str(finding.get("tool", "")),
+                str(finding.get("severity", "")),
+                str(finding.get("title", "")),
+                str(finding.get("target", "")),
+                str(finding.get("detail", "")),
+            )
+            if fkey not in seen_findings:
+                seen_findings.add(fkey)
+                all_findings.append(finding)
+
+    merged_subdomains = unique_preserve_order(all_subdomains)
+    merged_live_urls = unique_preserve_order(all_live_urls)
+
+    by_severity = {sev: 0 for sev in VALID_SEVERITIES}
+    for finding in all_findings:
+        sev = normalize_severity(str(finding.get("severity", "info")))
+        by_severity[sev] = by_severity.get(sev, 0) + 1
+
+    all_report = {
+        "target": "all",
+        "targets": targets,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "summary": {
+            "total_findings": len(all_findings),
+            "by_severity": by_severity,
+            "subdomains_count": len(merged_subdomains),
+            "live_urls_count": len(merged_live_urls),
+            "open_ports_count": len(all_open_ports),
+            "crawl_urls_count": total_crawl_urls_count,
+        },
+        "assets": {
+            "subdomains": merged_subdomains,
+            "live_urls": merged_live_urls,
+            "open_ports": all_open_ports,
+        },
+        "findings": all_findings,
+    }
+
+    sarif_report = build_sarif("all", all_findings)
+
+    json_out = results_dir / "all-findings.json"
+    sarif_out = results_dir / "all-findings.sarif"
+
+    with json_out.open("w", encoding="utf-8") as fh:
+        json.dump(all_report, fh, indent=2)
+        fh.write("\n")
+
+    with sarif_out.open("w", encoding="utf-8") as fh:
+        json.dump(sarif_report, fh, indent=2)
+        fh.write("\n")
+
+    return json_out, sarif_out
+
+
+def diff_reports(domain: str, current_path: Path, prev_path: Path, results_dir: Path) -> tuple[Path, Path]:
+    """Compare current <domain>-findings.json against prev_path and write diff JSON + Markdown."""
+    with current_path.open("r", encoding="utf-8") as fh:
+        current = json.load(fh)
+    with prev_path.open("r", encoding="utf-8") as fh:
+        prev = json.load(fh)
+
+    curr_assets = current.get("assets", {})
+    prev_assets = prev.get("assets", {})
+
+    prev_subs = set(prev_assets.get("subdomains", []))
+    new_subdomains = unique_preserve_order(
+        [s for s in curr_assets.get("subdomains", []) if s not in prev_subs]
+    )
+
+    prev_urls = set(prev_assets.get("live_urls", []))
+    new_live_urls = unique_preserve_order(
+        [u for u in curr_assets.get("live_urls", []) if u not in prev_urls]
+    )
+
+    prev_port_keys = {
+        (p.get("port"), p.get("protocol"))
+        for p in prev_assets.get("open_ports", [])
+    }
+    new_open_ports: list[dict[str, Any]] = []
+    seen_new_ports: set[tuple[Any, Any]] = set()
+    for p in curr_assets.get("open_ports", []):
+        key = (p.get("port"), p.get("protocol"))
+        if key not in prev_port_keys and key not in seen_new_ports:
+            seen_new_ports.add(key)
+            new_open_ports.append(p)
+
+    prev_finding_keys = {
+        (
+            str(f.get("tool", "")),
+            str(f.get("severity", "")),
+            str(f.get("title", "")),
+            str(f.get("target", "")),
+            str(f.get("detail", "")),
+        )
+        for f in prev.get("findings", [])
+    }
+    new_findings: list[dict[str, Any]] = []
+    seen_new_findings: set[tuple[str, str, str, str, str]] = set()
+    for f in current.get("findings", []):
+        key = (
+            str(f.get("tool", "")),
+            str(f.get("severity", "")),
+            str(f.get("title", "")),
+            str(f.get("target", "")),
+            str(f.get("detail", "")),
+        )
+        if key not in prev_finding_keys and key not in seen_new_findings:
+            seen_new_findings.add(key)
+            new_findings.append(f)
+
+    generated_at = datetime.now(timezone.utc).isoformat()
+    diff_data = {
+        "target": domain,
+        "generated_at": generated_at,
+        "previous_report": str(prev_path),
+        "current_report": str(current_path),
+        "summary": {
+            "new_subdomains_count": len(new_subdomains),
+            "new_live_urls_count": len(new_live_urls),
+            "new_open_ports_count": len(new_open_ports),
+            "new_findings_count": len(new_findings),
+        },
+        "new_subdomains": new_subdomains,
+        "new_live_urls": new_live_urls,
+        "new_open_ports": new_open_ports,
+        "new_findings": new_findings,
+    }
+
+    diff_json_out = results_dir / f"{domain}-diff.json"
+    diff_md_out = results_dir / f"{domain}-diff.md"
+
+    with diff_json_out.open("w", encoding="utf-8") as fh:
+        json.dump(diff_data, fh, indent=2)
+        fh.write("\n")
+
+    md_lines = [
+        f"# Recon Diff Report: {domain}",
+        "",
+        f"- **Generated:** {generated_at}",
+        f"- **Previous:** `{prev_path}`",
+        f"- **Current:** `{current_path}`",
+        "",
+        "## Summary",
+        "",
+        f"- New subdomains: **{len(new_subdomains)}**",
+        f"- New live URLs: **{len(new_live_urls)}**",
+        f"- New open ports: **{len(new_open_ports)}**",
+        f"- New findings: **{len(new_findings)}**",
+        "",
+        f"## New Subdomains ({len(new_subdomains)})",
+        "",
+    ]
+    if new_subdomains:
+        md_lines.extend(f"- `{s}`" for s in new_subdomains)
+    else:
+        md_lines.append("_None_")
+
+    md_lines.extend(["", f"## New Live URLs ({len(new_live_urls)})", ""])
+    if new_live_urls:
+        md_lines.extend(f"- `{u}`" for u in new_live_urls)
+    else:
+        md_lines.append("_None_")
+
+    md_lines.extend(["", f"## New Open Ports ({len(new_open_ports)})", ""])
+    if new_open_ports:
+        for p in new_open_ports:
+            svc = p.get("service") or "unknown"
+            detail = f" — {p['detail']}" if p.get("detail") else ""
+            md_lines.append(f"- `{p.get('port')}/{p.get('protocol', 'tcp')}` ({svc}){detail}")
+    else:
+        md_lines.append("_None_")
+
+    md_lines.extend(["", f"## New Findings ({len(new_findings)})", ""])
+    if new_findings:
+        for f in new_findings:
+            sev = str(f.get("severity", "info")).upper()
+            title = f.get("title", "")
+            target = f.get("target", "")
+            tool = f.get("tool", "")
+            md_lines.append(f"- **[{sev}]** {title} (`{target}`, tool: `{tool}`)")
+    else:
+        md_lines.append("_None_")
+
+    md_lines.append("")
+    diff_md_out.write_text("\n".join(md_lines), encoding="utf-8")
+
+    return diff_json_out, diff_md_out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Export parrot-recon scan artifacts to JSON and SARIF v2.1.0."
     )
-    parser.add_argument("--domain", required=True, help="Target domain name.")
+    parser.add_argument("--domain", help="Target domain name.")
     parser.add_argument(
         "--results-dir",
         default="results/",
         help="Directory containing scan artifacts (default: results/).",
     )
+    parser.add_argument(
+        "--aggregate",
+        action="store_true",
+        help="Merge all *-findings.json in --results-dir into all-findings.json and all-findings.sarif.",
+    )
+    parser.add_argument(
+        "--diff",
+        metavar="PREV_JSON",
+        help="Compare current <domain>-findings.json against PREV_JSON and write <domain>-diff.{json,md}.",
+    )
     args = parser.parse_args()
 
-    json_out, sarif_out = export_reports(args.domain, Path(args.results_dir))
-    print(f"Wrote JSON report: {json_out}")
-    print(f"Wrote SARIF report: {sarif_out}")
+    if not args.domain and not args.aggregate:
+        parser.error("--domain is required unless --aggregate is specified.")
+    if args.diff and not args.domain:
+        parser.error("--diff requires --domain.")
+
+    results_dir = Path(args.results_dir)
+
+    if args.domain:
+        json_out, sarif_out = export_reports(args.domain, results_dir)
+        print(f"Wrote JSON report: {json_out}")
+        print(f"Wrote SARIF report: {sarif_out}")
+
+        if args.diff:
+            prev_path = Path(args.diff)
+            if not prev_path.is_file():
+                parser.error(f"Previous report not found: {prev_path}")
+            diff_json_out, diff_md_out = diff_reports(args.domain, json_out, prev_path, results_dir)
+            print(f"Wrote diff JSON: {diff_json_out}")
+            print(f"Wrote diff Markdown: {diff_md_out}")
+
+    if args.aggregate:
+        all_json_out, all_sarif_out = aggregate_reports(results_dir)
+        print(f"Wrote aggregated JSON report: {all_json_out}")
+        print(f"Wrote aggregated SARIF report: {all_sarif_out}")
+
     return 0
 
 

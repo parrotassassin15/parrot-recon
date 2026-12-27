@@ -127,6 +127,7 @@ sudo ./parrot-recon.sh -d <domain> -t <WEB|API|ALL> [options]
 | `-H` | Custom HTTP header (repeatable) for `httpx`/`katana`/`nuclei`/`ffuf`. | — |
 | `-x` | HTTP/SOCKS5 proxy URL for web scanners. | — |
 | `-R`, `-rl` | Global rate limit (requests/sec for `naabu`/`httpx`/`katana`/`nuclei`/`ffuf`). | — |
+| `-D`, `--diff` | Compare current scan results against a previous baseline (`--diff` in `export_reports.py`). | — |
 | `-r` | Resume mode (skip steps with existing non-empty output). | Off |
 | `-h` | Show help and exit. | — |
 
@@ -144,6 +145,9 @@ sudo ./parrot-recon.sh -d <domain> -t <WEB|API|ALL> [options]
 | `SMTP_TLS` | TLS mode: `starttls` (default), `ssl`, `none`, or `auto`. |
 | `MAIL_TO` | Default recipient email address if `-m` is omitted. |
 | `RECON_PORT` | Default listening port for `serve_results.py` (default: `8098`). |
+| `RECON_SERVER_TOKEN` | Optional authentication token for `serve_results.py` (`Authorization: Bearer <token>` or `?token=`). |
+| `SLACK_WEBHOOK_URL` | Slack incoming webhook URL for scan completion alerts. |
+| `DISCORD_WEBHOOK_URL` | Discord webhook URL for scan completion alerts. |
 | `CMSMAP_FULL` | Set to `1` to enable `cmsmap` full scan mode (`-F`). |
 | `DORK_DELAY` | Delay in seconds between OSINT dorking requests. |
 
@@ -157,6 +161,7 @@ Every run writes raw tool outputs plus an executive report (`<domain>-summary.md
 python3 webdav/serve_results.py --dir results --port 8098
 ```
 
+- Binds to `127.0.0.1` by default for local-only access (override with `--host` / `RECON_HOST`). Set `RECON_SERVER_TOKEN` (or `--token`) to require token authentication.
 - Browse and search all scan artifacts in a dark-mode web UI.
 - Mount `results/` remotely over WebDAV for collaborative triage.
 
@@ -221,14 +226,14 @@ Tracked in [GitHub Issues](https://github.com/parrotassassin15/parrot-recon/issu
 - [x] **JS & endpoint crawling**: `katana` / `gau` for JavaScript route and parameter harvesting.
 - [x] **Custom HTTP options**: Custom `-H` headers and `-x` SOCKS5/HTTP proxy support.
 - [ ] **OWASP automated attack suite toggles**: `tools/Injectus.py` (Open Redirect/CRLF), `tools/XSRFProbe` (CSRF), `tools/FDsploit` (LFI/traversal), and `tools/jwt_tool.py` (JWT checks).
-- [ ] **Multi-channel alerting webhooks**: Slack, Discord, Microsoft Teams, and Telegram dispatchers.
+- [x] **Multi-channel alerting webhooks**: Slack (`SLACK_WEBHOOK_URL`) and Discord (`DISCORD_WEBHOOK_URL`) completion alerts (Microsoft Teams and Telegram planned).
 - [ ] **Parallel stage execution** across independent OSINT / DNS stages.
 
 ### Phase 3: Scale, CI/CD & Continuous Recon ([#4](https://github.com/parrotassassin15/parrot-recon/issues/4), [#5](https://github.com/parrotassassin15/parrot-recon/issues/5))
 - [x] **Scope, resume & CI/CD output**: Out-of-scope exclusions (`-e`), `--resume` (`-r`) checkpointing, and **JSON / SARIF v2.1.0** (`<domain>-findings.{json,sarif}`).
-- [x] **Containerization & CI**: Official `Dockerfile` and GitHub Actions CI (`bash -n`, `shellcheck`, `py_compile`, `go vet`).
+- [x] **Containerization & CI**: Official `Dockerfile` and GitHub Actions CI (`bash -n`, `shellcheck`, `py_compile`, `go vet`, `unittest`).
 - [x] **Multi-target, rate-limiting & rootless mode**: Multi-target list (`-l`), global rate limit (`-R`/`-rl`), and rootless execution (TCP connect fallback when non-root; UDP `-u` requires root).
-- [ ] **Continuous Recon & Diff Engine**: Historical scan comparison alerting on newly opened ports or subdomains, backed by SQLite / PostgreSQL.
+- [x] **Continuous Recon & Diff Engine**: Historical scan comparison (`-D`/`--diff`) alerting on newly opened ports, subdomains, or findings.
 
 ---
 
