@@ -230,3 +230,9 @@ results/
 ## Contributing
 
 Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, test commands, and pull request guidelines.
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
