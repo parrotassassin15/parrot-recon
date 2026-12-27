@@ -34,7 +34,6 @@
 - [Command-Line Flags](#command-line-flags)
 - [Environment Variables](#environment-variables)
 - [Results Dashboard & WebDAV](#results-dashboard--webdav)
-- [Roadmap & Next Phases](#roadmap--next-phases)
 - [Contributing](#contributing)
 
 ---
@@ -214,36 +213,6 @@ results/
 
 ---
 
-## Roadmap
-
-Tracked in [GitHub Issues](https://github.com/parrotassassin15/parrot-recon/issues):
-
-### Phase 1: Completed & Integrated
-- [x] **Completion email via any SMTP server** (`-m <email>` or `MAIL_TO`, with executive stats & report attachments; optional Mailgun fallback).
-- [x] **Local web server & WebDAV explorer** (`-s` flag, `webdav/serve_results.py` with dark-mode web preview & JSON API).
-- [x] **Consolidated executive summary generation** (`<domain>-summary.md` and HTML dashboard).
-- [x] **UDP Port Scanning option** (`-u` flag for top 100 UDP services).
-- [x] **Subdomain takeover detection** (`subzy` integrated against enumerated subdomains).
-- [x] **Automatic `$SUDO_USER` file ownership fixing** & **domain format sanitizer**.
-
-### Phase 2: Live Host Pipeline & Vulnerability Engine Expansion ([#2](https://github.com/parrotassassin15/parrot-recon/issues/2), [#3](https://github.com/parrotassassin15/parrot-recon/issues/3))
-- [x] **Live host & fast port pipeline**: `dnsx` (resolution + wildcard filtering), `httpx` (live web probing & tech stack), and `naabu` (fast port sweep before targeted `nmap -sV`).
-- [x] **JS & endpoint crawling**: `katana` / `gau` for JavaScript route and parameter harvesting.
-- [x] **Custom HTTP options**: Custom `-H` headers and `-x` SOCKS5/HTTP proxy support.
-- [x] **OWASP automated attack suite toggles**: `tools/Injectus.py` (Open Redirect/CRLF), `tools/XSRFProbe` (CSRF), `tools/FDsploit` (LFI/traversal), and `tools/jwt_tool.py` (JWT checks) via `-O` / `--owasp`.
-- [x] **Multi-channel alerting webhooks**: Slack (`SLACK_WEBHOOK_URL`) and Discord (`DISCORD_WEBHOOK_URL`) completion alerts (Microsoft Teams and Telegram planned).
-- [x] **Parallel stage execution** across independent OSINT / DNS and HTTP/TLS stages.
-
-### Phase 3: Scale, CI/CD & Continuous Recon ([#4](https://github.com/parrotassassin15/parrot-recon/issues/4), [#5](https://github.com/parrotassassin15/parrot-recon/issues/5))
-- [x] **Scope, resume & CI/CD output**: Out-of-scope exclusions (`-e`), `--resume` (`-r`) checkpointing, and **JSON / SARIF v2.1.0** (`<domain>-findings.{json,sarif}`).
-- [x] **Containerization & CI**: Official `Dockerfile` and GitHub Actions CI (`bash -n`, `shellcheck`, `py_compile`, `go vet`, `unittest`).
-- [x] **Multi-target, rate-limiting & rootless mode**: Multi-target list (`-l`), global rate limit (`-R`/`-rl`), and rootless execution (TCP connect fallback when non-root; UDP `-u` requires root).
-- [x] **Continuous Recon & Diff Engine**: Historical scan comparison (`-D`/`--diff`) alerting on newly opened ports, subdomains, or findings.
-
----
-
 ## Contributing
 
-1. Fork the repository and create a feature branch.
-2. Run `bash -n` / `shellcheck` on shell scripts and `python3 -m py_compile` on Python files.
-3. Open a pull request against `main`—see open issues for good first targets!
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, test commands, and pull request guidelines.
