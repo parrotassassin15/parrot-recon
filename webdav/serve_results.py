@@ -9,12 +9,14 @@ Zero external dependencies required (uses Python standard library).
 import argparse
 import html
 import http.server
+import io
 import json
 import mimetypes
 import os
 import socket
 import socketserver
 import sys
+import tarfile
 import threading
 import time
 from urllib.parse import unquote, urlparse
@@ -485,6 +487,38 @@ class ResultsHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+
+        if path == "/results-archive.tar.gz":
+            base_real = os.path.realpath(self.results_dir)
+            buf = io.BytesIO()
+            try:
+                with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                    if os.path.isdir(base_real):
+                        for root, dirnames, filenames in os.walk(base_real, followlinks=False):
+                            dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".")]
+                            for fname in sorted(filenames):
+                                if fname.startswith("."):
+                                    continue
+                                full_path = os.path.join(root, fname)
+                                if os.path.islink(full_path):
+                                    resolved = os.path.realpath(full_path)
+                                    if not (resolved == base_real or resolved.startswith(base_real + os.sep)):
+                                        continue
+                                    if not os.path.exists(resolved):
+                                        continue
+                                rel_path = os.path.relpath(full_path, base_real)
+                                tar.add(full_path, arcname=rel_path)
+                archive_bytes = buf.getvalue()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/gzip")
+                self.send_header("Content-Disposition", 'attachment; filename="parrot-recon-results.tar.gz"')
+                self.send_header("Content-Length", str(len(archive_bytes)))
+                self.end_headers()
+                self.wfile.write(archive_bytes)
+                return
+            except Exception as e:
+                self.send_error(500, f"Error creating archive: {e}")
+                return
 
         if path == "/api/files":
             files_meta = []

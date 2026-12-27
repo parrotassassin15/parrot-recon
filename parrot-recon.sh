@@ -49,6 +49,10 @@ api_collection=""
 domain=""
 type=""
 wordlist=""
+exclude_file=""
+declare -a http_headers=()
+proxy_url=""
+resume_mode=0
 
 scan_start_time=$(date +%s)
 scan_start_date=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
@@ -112,6 +116,54 @@ saved() {
     return 1
 }
 
+# returns 0 if resume mode is active and the step's output file is already non-empty
+should_skip_resume() {
+    local label=$1 file=$2
+    if [ "$resume_mode" -eq 1 ] && [ -s "$file" ]; then
+        info "Resume: skipping ${label} (existing output: $file)"
+        return 0
+    fi
+    return 1
+}
+
+# strips out-of-scope hosts/domains/IPs listed in -e <exclude_file> from a file in place
+filter_excluded_hosts() {
+    local file=$1
+    [ -n "$exclude_file" ] && [ -s "$file" ] || return 0
+
+    local clean_excludes=$tmp_dir/excludes-clean.txt
+    sed 's/\r$//; s/^[[:space:]]*//; s/[[:space:]]*$//' "$exclude_file" \
+        | grep -v -E '^(#|$)' > "$clean_excludes" || true
+    [ -s "$clean_excludes" ] || return 0
+
+    local before after
+    before=$(wc -l < "$file")
+    awk 'NR==FNR {
+        pat=$0
+        sub(/^\*\./, "", pat)
+        excl[tolower(pat)]=1
+        next
+    }
+    {
+        line=$0
+        host=tolower(line)
+        sub(/^https?:\/\//, "", host)
+        sub(/[\/:].*$/, "", host)
+        if (host in excl) next
+        skip=0
+        for (e in excl) {
+            if (length(host) > length(e) && substr(host, length(host)-length(e)) == "." e) {
+                skip=1
+                break
+            }
+        }
+        if (!skip) print line
+    }' "$clean_excludes" "$file" > "$tmp_dir/filtered-hosts.txt"
+    mv "$tmp_dir/filtered-hosts.txt" "$file"
+    after=$(wc -l < "$file")
+    info "Scope filter (-e): kept $after of $before entry(ies) in $(basename "$file")"
+}
+
 # sslyze exits non-zero whenever a scan command reports a problem
 run_sslyze() {
     local label=$1 out=$2; shift 2
@@ -144,6 +196,10 @@ usage() {
     echo "  -p <port>        Port for Results Web Server (default: 8098)"
     echo "  -u               Enable Nmap UDP port scan (scans top 100 ports)"
     echo "  -o <dir>         Custom output directory (default: results/)"
+    echo "  -e <file>        Exclude file of out-of-scope domains, hosts, or IPs"
+    echo "  -H <header>      Custom HTTP header (repeatable; passed to httpx/katana/nuclei/ffuf)"
+    echo "  -x <proxy_url>   HTTP/SOCKS5 proxy URL (passed to httpx/katana/nuclei/ffuf)"
+    echo "  -r               Resume mode (skip steps with non-empty output in results dir)"
     echo "  -h               Show this help menu"
     format_newline
     echo "Environment Variables:"
@@ -312,97 +368,225 @@ web_scan() {
 
     local target=$scheme://$domain
 
+    declare -a pd_http_args=()
+    declare -a ffuf_http_args=()
+    local hdr
+    for hdr in "${http_headers[@]}"; do
+        pd_http_args+=(-H "$hdr")
+        ffuf_http_args+=(-H "$hdr")
+    done
+    if [ -n "$proxy_url" ]; then
+        pd_http_args+=(-proxy "$proxy_url")
+        ffuf_http_args+=(-x "$proxy_url")
+    fi
+
     if require_tool go "Go SQL error probe"; then
-        run_step "SQL error probe" sql_probe "$target" \
-            && saved "SQL Error Probe Saved To: $results_dir/$domain-sqlerror-probe.txt" "$results_dir/$domain-sqlerror-probe.txt"
+        if ! should_skip_resume "SQL error probe" "$results_dir/$domain-sqlerror-probe.txt"; then
+            run_step "SQL error probe" sql_probe "$target" \
+                && saved "SQL Error Probe Saved To: $results_dir/$domain-sqlerror-probe.txt" "$results_dir/$domain-sqlerror-probe.txt"
+        fi
     fi
 
     if require_tool lynx "URL DORK scan"; then
-        step "Starting URL DORK Scan"
-        run_step "URL dork scan" bash "$tools_dir/dork.sh" "$domain" "$results_dir/$domain-dork.txt" \
-            && saved "URL DORK Scan Saved To: $results_dir/$domain-dork.txt" "$results_dir/$domain-dork.txt"
+        if ! should_skip_resume "URL DORK scan" "$results_dir/$domain-dork.txt"; then
+            step "Starting URL DORK Scan"
+            run_step "URL dork scan" bash "$tools_dir/dork.sh" "$domain" "$results_dir/$domain-dork.txt" \
+                && saved "URL DORK Scan Saved To: $results_dir/$domain-dork.txt" "$results_dir/$domain-dork.txt"
+        fi
+    fi
+
+    local naabu_ports=""
+    if require_tool naabu "Fast port sweep (naabu)"; then
+        if ! should_skip_resume "naabu port sweep" "$results_dir/$domain-naabu.txt"; then
+            step "Starting Fast Port Sweep (naabu)"
+            run_step "naabu" naabu -host "$domain" -top-ports 1000 -silent -o "$results_dir/$domain-naabu.txt" \
+                && saved "Naabu Port Sweep Saved To: $results_dir/$domain-naabu.txt" "$results_dir/$domain-naabu.txt"
+        fi
+        if [ -s "$results_dir/$domain-naabu.txt" ]; then
+            naabu_ports=$(awk -F: '/:[0-9]+$/ {print $NF}' "$results_dir/$domain-naabu.txt" | sort -nu | paste -sd, -)
+            [ -n "$naabu_ports" ] && info "Naabu discovered open port(s): $naabu_ports"
+        fi
     fi
 
     if require_tool nmap "Nmap TCP scan"; then
-        step "Starting Nmap TCP Scan"
-        run_step "Nmap TCP scan" \
-            nmap -sV -sC "$domain" -oA "$results_dir/$domain-tcp-scan" --open \
-            && ok "Nmap TCP Scan Saved To: $results_dir/$domain-tcp-scan.*"
+        if ! should_skip_resume "Nmap TCP scan" "$results_dir/$domain-tcp-scan.nmap"; then
+            step "Starting Nmap TCP Scan"
+            local -a nmap_port_args=()
+            [ -n "$naabu_ports" ] && nmap_port_args=(-p "$naabu_ports")
+            run_step "Nmap TCP scan" \
+                nmap -sV -sC "${nmap_port_args[@]}" "$domain" -oA "$results_dir/$domain-tcp-scan" --open \
+                && ok "Nmap TCP Scan Saved To: $results_dir/$domain-tcp-scan.*"
+        fi
     fi
 
     if [ "$enable_udp" -eq 1 ]; then
         if require_tool nmap "Nmap UDP scan"; then
-            step "Starting Nmap UDP Scan (Top 100 Ports)"
-            run_step "Nmap UDP scan" \
-                nmap -sV -sU --top-ports 100 "$domain" -oA "$results_dir/$domain-udp-scan" --open \
-                && ok "Nmap UDP Scan Saved To: $results_dir/$domain-udp-scan.*"
+            if ! should_skip_resume "Nmap UDP scan" "$results_dir/$domain-udp-scan.nmap"; then
+                step "Starting Nmap UDP Scan (Top 100 Ports)"
+                run_step "Nmap UDP scan" \
+                    nmap -sV -sU --top-ports 100 "$domain" -oA "$results_dir/$domain-udp-scan" --open \
+                    && ok "Nmap UDP Scan Saved To: $results_dir/$domain-udp-scan.*"
+            fi
         fi
     fi
 
     if require_tool wafw00f "IDS/IPS detection"; then
-        step "Starting IDS/IPS Detection"
-        run_step "wafw00f" wafw00f "$target" -o "$results_dir/wafw00f-$domain.txt" \
-            && saved "IDS/IPS Results Saved To: $results_dir/wafw00f-$domain.txt" "$results_dir/wafw00f-$domain.txt"
+        if ! should_skip_resume "IDS/IPS detection" "$results_dir/wafw00f-$domain.txt"; then
+            step "Starting IDS/IPS Detection"
+            run_step "wafw00f" wafw00f "$target" -o "$results_dir/wafw00f-$domain.txt" \
+                && saved "IDS/IPS Results Saved To: $results_dir/wafw00f-$domain.txt" "$results_dir/wafw00f-$domain.txt"
+        fi
     fi
 
+    local sub_file=$results_dir/subdomains-$domain.txt
     if require_tool curl "Subdomain enumeration"; then
-        step "Starting Subdomain Enumeration"
-        run_step "subdomain enumeration" \
-            bash "$tools_dir/subenum.sh" "$domain" "$results_dir/subdomains-$domain.txt" \
-            && saved "Subdomains Saved To: $results_dir/subdomains-$domain.txt" \
-                     "$results_dir/subdomains-$domain.txt"
+        if ! should_skip_resume "Subdomain enumeration" "$sub_file"; then
+            step "Starting Subdomain Enumeration"
+            run_step "subdomain enumeration" \
+                bash "$tools_dir/subenum.sh" "$domain" "$sub_file" \
+                && saved "Subdomains Saved To: $sub_file" "$sub_file"
+        fi
+        filter_excluded_hosts "$sub_file"
 
         # If subdomains were found and subzy is installed, run subdomain takeover detection
-        if [ -s "$results_dir/subdomains-$domain.txt" ] && have subzy; then
-            step "Starting Subdomain Takeover Enumeration (subzy)"
-            run_step "Subdomain takeover" \
-                subzy run --targets "$results_dir/subdomains-$domain.txt" --hide_fails --verify_ssl > "$results_dir/takeover-$domain.txt" 2>&1 \
-                && saved "Subdomain Takeover Results Saved To: $results_dir/takeover-$domain.txt" "$results_dir/takeover-$domain.txt"
+        if [ -s "$sub_file" ] && have subzy; then
+            if ! should_skip_resume "Subdomain takeover (subzy)" "$results_dir/takeover-$domain.txt"; then
+                step "Starting Subdomain Takeover Enumeration (subzy)"
+                run_step "Subdomain takeover" \
+                    subzy run --targets "$sub_file" --hide_fails --verify_ssl > "$results_dir/takeover-$domain.txt" 2>&1 \
+                    && saved "Subdomain Takeover Results Saved To: $results_dir/takeover-$domain.txt" "$results_dir/takeover-$domain.txt"
+            fi
+        fi
+    fi
+
+    local dnsx_file=$results_dir/$domain-dnsx.txt
+    local resolved_hosts_file=$results_dir/$domain-resolved-hosts.txt
+    if [ -s "$sub_file" ] && require_tool dnsx "DNS resolution (dnsx)"; then
+        if ! should_skip_resume "DNS resolution (dnsx)" "$dnsx_file"; then
+            step "Starting DNS Resolution (dnsx)"
+            run_step "dnsx" dnsx -l "$sub_file" -silent -a -aaaa -cname -resp -o "$dnsx_file" \
+                && saved "DNS Resolution Saved To: $dnsx_file" "$dnsx_file"
+        fi
+        if [ -s "$dnsx_file" ]; then
+            awk '{print $1}' "$dnsx_file" | sort -u > "$resolved_hosts_file"
+            filter_excluded_hosts "$resolved_hosts_file"
+            saved "Resolved Hosts Saved To: $resolved_hosts_file" "$resolved_hosts_file" || true
+        fi
+    fi
+
+    local httpx_file=$results_dir/$domain-httpx.txt
+    local live_urls_file=$results_dir/$domain-live-urls.txt
+    if require_tool httpx "Live HTTP probing (httpx)"; then
+        if ! should_skip_resume "Live HTTP probing (httpx)" "$httpx_file"; then
+            step "Starting Live HTTP Probing (httpx)"
+            if [ -s "$resolved_hosts_file" ]; then
+                run_step "httpx" httpx -l "$resolved_hosts_file" -silent -sc -title -td "${pd_http_args[@]}" -o "$httpx_file" \
+                    && saved "Live HTTP Probe Results Saved To: $httpx_file" "$httpx_file"
+            else
+                run_step "httpx" httpx -u "$target" -silent -sc -title -td "${pd_http_args[@]}" -o "$httpx_file" \
+                    && saved "Live HTTP Probe Results Saved To: $httpx_file" "$httpx_file"
+            fi
+        fi
+        if [ -s "$httpx_file" ]; then
+            awk '{print $1}' "$httpx_file" | sort -u > "$live_urls_file"
+            filter_excluded_hosts "$live_urls_file"
+            saved "Live URLs Saved To: $live_urls_file" "$live_urls_file" || true
+        fi
+    fi
+
+    local katana_file=$results_dir/$domain-katana.txt
+    local gau_file=$results_dir/$domain-gau.txt
+    local crawl_urls_file=$results_dir/$domain-crawl-urls.txt
+    if require_tool katana "JS & endpoint crawling (katana)"; then
+        if ! should_skip_resume "JS & endpoint crawling (katana)" "$katana_file"; then
+            step "Starting JS & Endpoint Crawling (katana)"
+            if [ -s "$live_urls_file" ]; then
+                run_step "katana" katana -list "$live_urls_file" -d 2 -jc -silent "${pd_http_args[@]}" -o "$katana_file" \
+                    && saved "Katana Crawl Results Saved To: $katana_file" "$katana_file"
+            else
+                run_step "katana" katana -u "$target" -d 2 -jc -silent "${pd_http_args[@]}" -o "$katana_file" \
+                    && saved "Katana Crawl Results Saved To: $katana_file" "$katana_file"
+            fi
+        fi
+    fi
+
+    if require_tool gau "Archive URL fetching (gau)"; then
+        if ! should_skip_resume "Archive URL fetching (gau)" "$gau_file"; then
+            step "Fetching Archive URLs (gau)"
+            run_step "gau" bash -c 'gau "$1" > "$2"' _ "$domain" "$gau_file" \
+                && saved "Archive URLs Saved To: $gau_file" "$gau_file"
+        fi
+    fi
+
+    if [ -s "$katana_file" ] || [ -s "$gau_file" ]; then
+        if ! should_skip_resume "Merged crawl URLs" "$crawl_urls_file"; then
+            {
+                [ -s "$katana_file" ] && cat "$katana_file"
+                [ -s "$gau_file" ] && cat "$gau_file"
+            } | grep -v '^[[:space:]]*$' | sort -u > "$crawl_urls_file"
+            filter_excluded_hosts "$crawl_urls_file"
+            saved "Merged Crawl URLs Saved To: $crawl_urls_file" "$crawl_urls_file" || true
         fi
     fi
 
     if require_tool nikto "Nikto scan"; then
-        step "Starting Nikto Scan"
-        rm -f "$results_dir/nikto-$domain.txt"
-        run_step "Nikto" nikto -h "$domain" -Format txt -o "$results_dir/nikto-$domain" \
-            && saved "Nikto Scan Saved To: $results_dir/nikto-$domain.txt" "$results_dir/nikto-$domain.txt"
+        if ! should_skip_resume "Nikto scan" "$results_dir/nikto-$domain.txt"; then
+            step "Starting Nikto Scan"
+            rm -f "$results_dir/nikto-$domain.txt"
+            run_step "Nikto" nikto -h "$domain" -Format txt -o "$results_dir/nikto-$domain" \
+                && saved "Nikto Scan Saved To: $results_dir/nikto-$domain.txt" "$results_dir/nikto-$domain.txt"
+        fi
     fi
 
     if require_tool cmsmap "CMS enumeration"; then
-        step "Starting CMS Enumeration"
-        rm -f "$results_dir/cmsenum-$domain.txt"
-        cmsmap_args=(-s)
-        [ "${CMSMAP_FULL:-0}" = "1" ] && cmsmap_args=(-F -s)
-        run_step "cmsmap" cmsmap "${cmsmap_args[@]}" "$target" -o "$results_dir/cmsenum-$domain.txt" \
-            && saved "CMS Enumeration Saved To: $results_dir/cmsenum-$domain.txt" "$results_dir/cmsenum-$domain.txt"
+        if ! should_skip_resume "CMS enumeration" "$results_dir/cmsenum-$domain.txt"; then
+            step "Starting CMS Enumeration"
+            rm -f "$results_dir/cmsenum-$domain.txt"
+            cmsmap_args=(-s)
+            [ "${CMSMAP_FULL:-0}" = "1" ] && cmsmap_args=(-F -s)
+            run_step "cmsmap" cmsmap "${cmsmap_args[@]}" "$target" -o "$results_dir/cmsenum-$domain.txt" \
+                && saved "CMS Enumeration Saved To: $results_dir/cmsenum-$domain.txt" "$results_dir/cmsenum-$domain.txt"
+        fi
     fi
 
     if require_tool sslyze "SSL scans"; then
         step "Starting SSL Scans"
-        run_sslyze "sslyze full scan" "$results_dir/$domain-sslyze-regular.txt" "$domain" \
-            && saved "Regular SSL Scan Saved To: $results_dir/$domain-sslyze-regular.txt" "$results_dir/$domain-sslyze-regular.txt"
-        run_sslyze "sslyze heartbleed" "$results_dir/$domain-sslyze-heartbleed.txt" --heartbleed "$domain" \
-            && saved "HeartBleed Scan Saved To: $results_dir/$domain-sslyze-heartbleed.txt" "$results_dir/$domain-sslyze-heartbleed.txt"
-        run_sslyze "sslyze robot" "$results_dir/$domain-sslyze-robot.txt" --robot "$domain" \
-            && saved "Robot Scan Saved To: $results_dir/$domain-sslyze-robot.txt" "$results_dir/$domain-sslyze-robot.txt"
+        if ! should_skip_resume "sslyze full scan" "$results_dir/$domain-sslyze-regular.txt"; then
+            run_sslyze "sslyze full scan" "$results_dir/$domain-sslyze-regular.txt" "$domain" \
+                && saved "Regular SSL Scan Saved To: $results_dir/$domain-sslyze-regular.txt" "$results_dir/$domain-sslyze-regular.txt"
+        fi
+        if ! should_skip_resume "sslyze heartbleed" "$results_dir/$domain-sslyze-heartbleed.txt"; then
+            run_sslyze "sslyze heartbleed" "$results_dir/$domain-sslyze-heartbleed.txt" --heartbleed "$domain" \
+                && saved "HeartBleed Scan Saved To: $results_dir/$domain-sslyze-heartbleed.txt" "$results_dir/$domain-sslyze-heartbleed.txt"
+        fi
+        if ! should_skip_resume "sslyze robot" "$results_dir/$domain-sslyze-robot.txt"; then
+            run_sslyze "sslyze robot" "$results_dir/$domain-sslyze-robot.txt" --robot "$domain" \
+                && saved "Robot Scan Saved To: $results_dir/$domain-sslyze-robot.txt" "$results_dir/$domain-sslyze-robot.txt"
+        fi
     fi
 
     if require_tool nuclei "Nuclei scans"; then
-        step "Starting Nuclei Scans"
-        run_step "nuclei" nuclei -u "$target" -o "$results_dir/nuclei-$domain.txt" \
-            && saved "Nuclei Scans Saved To: $results_dir/nuclei-$domain.txt" "$results_dir/nuclei-$domain.txt"
+        if ! should_skip_resume "Nuclei scans" "$results_dir/nuclei-$domain.txt"; then
+            step "Starting Nuclei Scans"
+            run_step "nuclei" nuclei -u "$target" "${pd_http_args[@]}" -o "$results_dir/nuclei-$domain.txt" \
+                && saved "Nuclei Scans Saved To: $results_dir/nuclei-$domain.txt" "$results_dir/nuclei-$domain.txt"
+        fi
     fi
 
     if require_tool python3 "Secure headers check"; then
-        step "Starting Secure Headers Check"
-        run_step "shcheck" \
-            bash -c 'python3 "$1" "$2" > "$3" 2>&1' _ "$tools_dir/shcheck.py" "$target" "$results_dir/$domain-shcheck.txt" \
-            && saved "Shcheck Results Saved To: $results_dir/$domain-shcheck.txt" "$results_dir/$domain-shcheck.txt"
+        if ! should_skip_resume "Secure headers check" "$results_dir/$domain-shcheck.txt"; then
+            step "Starting Secure Headers Check"
+            run_step "shcheck" \
+                bash -c 'python3 "$1" "$2" > "$3" 2>&1' _ "$tools_dir/shcheck.py" "$target" "$results_dir/$domain-shcheck.txt" \
+                && saved "Shcheck Results Saved To: $results_dir/$domain-shcheck.txt" "$results_dir/$domain-shcheck.txt"
+        fi
 
-        step "Starting CORS Enumeration"
-        run_step "cors_scanner" \
-            python3 "$tools_dir/cors_scanner.py" -u "$target" -csv "$results_dir/$domain-cors.csv" \
-            && saved "CORS Enumeration Results Saved To: $results_dir/$domain-cors.csv" "$results_dir/$domain-cors.csv"
+        if ! should_skip_resume "CORS enumeration" "$results_dir/$domain-cors.csv"; then
+            step "Starting CORS Enumeration"
+            run_step "cors_scanner" \
+                python3 "$tools_dir/cors_scanner.py" -u "$target" -csv "$results_dir/$domain-cors.csv" \
+                && saved "CORS Enumeration Results Saved To: $results_dir/$domain-cors.csv" "$results_dir/$domain-cors.csv"
+        fi
     fi
 
     local headi_bin=""
@@ -420,10 +604,12 @@ web_scan() {
     fi
 
     if [ -n "$headi_bin" ]; then
-        step "Starting HTTP HEADER INJECTION Enumeration"
-        run_step "headi" \
-            bash -c '"$1" -u "$2" > "$3" 2>&1' _ "$headi_bin" "$target/" "$results_dir/headi-$domain.txt" \
-            && saved "HTTP HEADER INJECTION Results Saved To: $results_dir/headi-$domain.txt" "$results_dir/headi-$domain.txt"
+        if ! should_skip_resume "HTTP header injection" "$results_dir/headi-$domain.txt"; then
+            step "Starting HTTP HEADER INJECTION Enumeration"
+            run_step "headi" \
+                bash -c '"$1" -u "$2" > "$3" 2>&1' _ "$headi_bin" "$target/" "$results_dir/headi-$domain.txt" \
+                && saved "HTTP HEADER INJECTION Results Saved To: $results_dir/headi-$domain.txt" "$results_dir/headi-$domain.txt"
+        fi
     else
         warn "Skipping HTTP header injection: headi is not built (re-run the install script)"
         skipped_steps+=("HTTP header injection (missing: headi)")
@@ -434,15 +620,20 @@ web_scan() {
             err "Wordlist not found: $wordlist"
             failed_steps+=("Content discovery (wordlist not found)")
         elif have ffuf; then
-            step "Starting Content Discovery (ffuf)"
-            run_step "ffuf" ffuf -u "$target/FUZZ" -w "$wordlist" -mc 200,201,204,301,302,307,401,403 \
-                -o "$results_dir/$domain-content-discovery.json" -of json \
-                && saved "Content Discovery Saved To: $results_dir/$domain-content-discovery.json" "$results_dir/$domain-content-discovery.json"
+            if ! should_skip_resume "Content discovery (ffuf)" "$results_dir/$domain-content-discovery.json"; then
+                step "Starting Content Discovery (ffuf)"
+                run_step "ffuf" ffuf -u "$target/FUZZ" -w "$wordlist" "${ffuf_http_args[@]}" \
+                    -mc 200,201,204,301,302,307,401,403 \
+                    -o "$results_dir/$domain-content-discovery.json" -of json \
+                    && saved "Content Discovery Saved To: $results_dir/$domain-content-discovery.json" "$results_dir/$domain-content-discovery.json"
+            fi
         elif have dirsearch; then
-            step "Starting Content Discovery (dirsearch)"
-            run_step "dirsearch" dirsearch -u "$target" -w "$wordlist" \
-                -o "$results_dir/$domain-content-discovery.txt" \
-                && saved "Content Discovery Saved To: $results_dir/$domain-content-discovery.txt" "$results_dir/$domain-content-discovery.txt"
+            if ! should_skip_resume "Content discovery (dirsearch)" "$results_dir/$domain-content-discovery.txt"; then
+                step "Starting Content Discovery (dirsearch)"
+                run_step "dirsearch" dirsearch -u "$target" -w "$wordlist" \
+                    -o "$results_dir/$domain-content-discovery.txt" \
+                    && saved "Content Discovery Saved To: $results_dir/$domain-content-discovery.txt" "$results_dir/$domain-content-discovery.txt"
+            fi
         else
             warn "Skipping content discovery: neither ffuf nor dirsearch is installed"
             skipped_steps+=("Content discovery (missing: ffuf/dirsearch)")
@@ -626,6 +817,14 @@ code { background: #21262d; padding: 2px 6px; border-radius: 4px; font-family: m
 EOF
 
     ok "Executive summary generated: $summary_md"
+
+    if have python3 && [ -f "$working_dir/tools/export_reports.py" ]; then
+        if python3 "$working_dir/tools/export_reports.py" --domain "$domain" --results-dir "$results_dir"; then
+            ok "Structured JSON & SARIF reports generated: $results_dir/$domain-findings.{json,sarif}"
+        else
+            warn "JSON/SARIF export failed"
+        fi
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -688,7 +887,7 @@ fix_permissions() {
 # Entry point
 # ---------------------------------------------------------------------------
 
-while getopts ":d:t:w:c:m:p:o:ush" opt; do
+while getopts ":d:t:w:c:m:p:o:e:H:x:rsuh" opt; do
     case ${opt} in
         d )
             domain=${OPTARG}
@@ -717,6 +916,18 @@ while getopts ":d:t:w:c:m:p:o:ush" opt; do
         o )
             results_dir=${OPTARG}
             ;;
+        e )
+            exclude_file=${OPTARG}
+            ;;
+        H )
+            http_headers+=("${OPTARG}")
+            ;;
+        x )
+            proxy_url=${OPTARG}
+            ;;
+        r )
+            resume_mode=1
+            ;;
         h )
             usage
             ;;
@@ -735,6 +946,11 @@ done
 if [ -z "$domain" ] || [ -z "$type" ]; then
     echo "${red}Domain and type are required.${reset}"
     usage
+fi
+
+if [ -n "$exclude_file" ] && [ ! -f "$exclude_file" ]; then
+    echo "${red}Exclude file not found: $exclude_file${reset}"
+    exit 1
 fi
 
 # Sanitize domain format (prevent metacharacter injections)

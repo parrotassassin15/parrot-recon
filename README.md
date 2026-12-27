@@ -73,9 +73,9 @@ flowchart LR
 | Mode | Stage | Tool / Module | Purpose |
 | :--- | :--- | :--- | :--- |
 | **WEB** | Subdomain Enum | `tools/subenum.sh` (`crt.sh`, Certspotter, HackerTarget, RapidDNS, `subfinder`, `sublist3r`) | Passive subdomain discovery |
-| **WEB** | Takeover Check | `subzy` | Dangling CNAME / subdomain takeover detection |
-| **WEB** | OSINT Dorking | `tools/dork.sh` (`lynx`) | Search-engine dorking for exposed paths & files |
-| **WEB** | Port & Service Scan | `nmap` (TCP `-sV -sC`, optional UDP `-u`) | Open ports, service versions, NSE scripts |
+| **WEB** | DNS & Takeover | `dnsx` + `subzy` | DNS resolution, wildcard filtering, and dangling CNAME takeover checks |
+| **WEB** | Live HTTP & Crawl | `httpx` + `katana` + `gau` | Live URL probing, tech detection, JS endpoint & archive crawling |
+| **WEB** | Port & Service Scan | `naabu` + `nmap` (TCP `-sV -sC`, optional UDP `-u`) | Fast port sweep feeding targeted Nmap service/NSE scans |
 | **WEB** | WAF Detection | `wafw00f` | Identify Cloudflare, AWS WAF, Akamai, etc. |
 | **WEB** | Vulnerability Scan | `nuclei` + `nikto` + `cmsmap` | CVEs, misconfigurations, exposures, CMS checks |
 | **WEB** | TLS & HTTP Security | `sslyze` + `shcheck.py` + `cors_scanner.py` + `headi` | Heartbleed/ROBOT, security headers, CORS, header injection |
@@ -122,6 +122,10 @@ sudo ./parrot-recon.sh -d <domain> -t <WEB|API|ALL> [options]
 | `-p` | Listening port for the results server. | `8098` |
 | `-u` | Enable Nmap UDP top-100 port scan. | Off |
 | `-o` | Custom output directory. | `results/` |
+| `-e` | Out-of-scope exclusion file (domains/hosts/IPs). | — |
+| `-H` | Custom HTTP header (repeatable) for `httpx`/`katana`/`nuclei`/`ffuf`. | — |
+| `-x` | HTTP/SOCKS5 proxy URL for web scanners. | — |
+| `-r` | Resume mode (skip steps with existing non-empty output). | Off |
 | `-h` | Show help and exit. | — |
 
 ---
@@ -211,15 +215,17 @@ Tracked in [GitHub Issues](https://github.com/parrotassassin15/parrot-recon/issu
 - [x] **Automatic `$SUDO_USER` file ownership fixing** & **domain format sanitizer**.
 
 ### Phase 2: Live Host Pipeline & Vulnerability Engine Expansion ([#2](https://github.com/parrotassassin15/parrot-recon/issues/2), [#3](https://github.com/parrotassassin15/parrot-recon/issues/3))
-- [ ] **Live host & fast port pipeline**: `dnsx` (resolution + wildcard filtering), `httpx` (live web probing & tech stack), and `naabu` (fast port sweep before targeted `nmap -sV`).
-- [ ] **JS & endpoint crawling**: `katana` / `gau` for JavaScript route and parameter harvesting.
+- [x] **Live host & fast port pipeline**: `dnsx` (resolution + wildcard filtering), `httpx` (live web probing & tech stack), and `naabu` (fast port sweep before targeted `nmap -sV`).
+- [x] **JS & endpoint crawling**: `katana` / `gau` for JavaScript route and parameter harvesting.
+- [x] **Custom HTTP options**: Custom `-H` headers and `-x` SOCKS5/HTTP proxy support.
 - [ ] **OWASP automated attack suite toggles**: `tools/Injectus.py` (Open Redirect/CRLF), `tools/XSRFProbe` (CSRF), `tools/FDsploit` (LFI/traversal), and `tools/jwt_tool.py` (JWT checks).
 - [ ] **Multi-channel alerting webhooks**: Slack, Discord, Microsoft Teams, and Telegram dispatchers.
-- [ ] **Parallel stage execution** & **custom HTTP options** (cookies, `-H` headers, `-x` SOCKS5/HTTP proxy).
+- [ ] **Parallel stage execution** across independent OSINT / DNS stages.
 
 ### Phase 3: Scale, CI/CD & Continuous Recon ([#4](https://github.com/parrotassassin15/parrot-recon/issues/4), [#5](https://github.com/parrotassassin15/parrot-recon/issues/5))
-- [ ] **Scope, scale & CI/CD output**: Multi-target lists (`-l`), out-of-scope exclusions (`-e`), rate limiting (`-rl`), `--resume` checkpointing, and **JSON / SARIF v2.1.0** output.
-- [ ] **Containerization & Rootless Execution**: Official `Dockerfile` + rootless mode (root only for raw-socket Nmap steps) and GitHub Actions CI (`shellcheck` + `py_compile` + `go vet`).
+- [x] **Scope, resume & CI/CD output**: Out-of-scope exclusions (`-e`), `--resume` (`-r`) checkpointing, and **JSON / SARIF v2.1.0** (`<domain>-findings.{json,sarif}`).
+- [x] **Containerization & CI**: Official `Dockerfile` and GitHub Actions CI (`bash -n`, `shellcheck`, `py_compile`, `go vet`).
+- [ ] **Multi-target & rate-limiting**: Multi-target list (`-l`), global rate limit (`-rl`), and rootless mode (root only for raw-socket Nmap steps).
 - [ ] **Continuous Recon & Diff Engine**: Historical scan comparison alerting on newly opened ports or subdomains, backed by SQLite / PostgreSQL.
 
 ---

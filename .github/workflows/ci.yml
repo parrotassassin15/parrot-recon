@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  lint-and-verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Check Bash syntax (bash -n)
+        run: |
+          shopt -s globstar nullglob
+          for f in *.sh tools/*.sh; do
+            echo "Checking $f"
+            bash -n "$f"
+          done
+
+      - name: Run ShellCheck (advisory)
+        run: |
+          shellcheck --severity=warning *.sh tools/*.sh || true
+
+      - name: Compile-check Python scripts
+        run: |
+          python3 -m py_compile webdav/serve_results.py mailserver/sendemail.py tools/*.py
+
+      - name: Run go vet in tools/
+        working-directory: tools
+        run: go vet ./...
