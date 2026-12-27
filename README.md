@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" alt="Parrot Recon — Bug Bounty Recon Automation" width="520" />
+</p>
+
 <h1 align="center">Parrot Recon</h1>
 
 <p align="center">
