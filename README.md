@@ -154,14 +154,71 @@ python3 webdav/serve_results.py --dir results --port 8098
 
 ---
 
-## Roadmap & Next Phases
+## Output
+
+Everything lands in `results/`, named after the target:
+
+```
+results/
+├── <domain>-summary.md                  Executive Markdown summary report
+├── <domain>-summary.html                Executive HTML summary dashboard
+├── <domain>-tcp-scan.{nmap,gnmap,xml}   Nmap TCP scan
+├── <domain>-udp-scan.{nmap,gnmap,xml}   Nmap UDP scan (when -u is passed)
+├── <domain>-dork.txt                    Dork report
+├── <domain>-dork-urls.txt               Bare URL list from the dork
+├── <domain>-sqlerror-probe.txt          SQL error probe
+├── <domain>-sslyze-{regular,heartbleed,robot}.txt
+├── <domain>-shcheck.txt                 Security headers
+├── <domain>-cors.csv                    CORS findings
+├── <domain>-content-discovery.json      ffuf (only with -w)
+├── <domain>-api-urls.txt                URLs pulled from the collection
+├── <domain>-api-authcheck.txt           Unauthenticated-access results
+├── nikto-<domain>.txt
+├── nikto-api-<host>.txt
+├── nmap-api-vuln-<host>.{nmap,gnmap,xml}
+├── nuclei-<domain>.txt
+├── subdomains-<domain>.txt
+├── takeover-<domain>.txt                Subdomain takeover findings (subzy)
+├── wafw00f-<domain>.txt
+├── cmsenum-<domain>.txt
+└── headi-<domain>.txt
+```
+
+---
+
+## Behaviour & Requirements
+
+- **Automatic permission fix:** When run via `sudo`, Parrot Recon automatically reassigns ownership of `results/` to `$SUDO_USER`.
+- **Resilient execution:** A missing tool skips its step; a failing tool is reported under Failed/Skipped in the closing summary without aborting the rest of the run.
+- **Scheme resolved once:** Resolves `https://` (falling back to `http://`) once and reuses it across all steps.
+- **Dorking & Subdomains:** `tools/dork.sh` queries Mojeek and DuckDuckGo (`DORK_DELAY=<seconds>`); `tools/subenum.sh` aggregates `crt.sh`, Certspotter, HackerTarget, RapidDNS, `subfinder`, and `sublist3r`.
+- **Gotchas:** `nikto` requires `XML::Writer` (`perl-xml-writer` / `libxml-writer-perl`); `cmsmap` writes to its `site-packages` data dir (requiring root) and skips `-F` unless `CMSMAP_FULL=1`.
+
+---
+
+## Roadmap
 
 Tracked in [GitHub Issues](https://github.com/parrotassassin15/parrot-recon/issues):
 
-- **Phase 1 — Live Host & Fast Port Pipeline**: Integrate `dnsx` (DNS resolution + wildcard filtering), `httpx` (live web probing, titles, tech fingerprinting), and `naabu` (fast port sweep before targeted `nmap -sV`).
-- **Phase 2 — Deep Web & JS Surface**: Add `katana` / `gau` for JavaScript endpoint & parameter harvesting.
-- **Phase 3 — Scope, Scale & CI/CD Output**: Support multi-target lists (`-l`), out-of-scope exclusions (`-e`), rate limiting (`-rl`), `--resume` checkpointing, and unified **JSON / SARIF v2.1.0** output.
-- **Phase 4 — Containerization & Rootless Execution**: Official `Dockerfile` + rootless mode (requiring `CAP_NET_RAW` / `sudo` only for raw-socket Nmap steps) and GitHub Actions (`shellcheck` + `ruff` + `go vet`).
+### Phase 1: Completed & Integrated
+- [x] **Completion email via Mailgun** (`-m <email>` or `MAILGUN_TO`, with executive stats & report attachments).
+- [x] **Local web server & WebDAV explorer** (`-s` flag, `webdav/serve_results.py` with dark-mode web preview & JSON API).
+- [x] **Consolidated executive summary generation** (`<domain>-summary.md` and HTML dashboard).
+- [x] **UDP Port Scanning option** (`-u` flag for top 100 UDP services).
+- [x] **Subdomain takeover detection** (`subzy` integrated against enumerated subdomains).
+- [x] **Automatic `$SUDO_USER` file ownership fixing** & **domain format sanitizer**.
+
+### Phase 2: Live Host Pipeline & Vulnerability Engine Expansion ([#2](https://github.com/parrotassassin15/parrot-recon/issues/2), [#3](https://github.com/parrotassassin15/parrot-recon/issues/3))
+- [ ] **Live host & fast port pipeline**: `dnsx` (resolution + wildcard filtering), `httpx` (live web probing & tech stack), and `naabu` (fast port sweep before targeted `nmap -sV`).
+- [ ] **JS & endpoint crawling**: `katana` / `gau` for JavaScript route and parameter harvesting.
+- [ ] **OWASP automated attack suite toggles**: `tools/Injectus.py` (Open Redirect/CRLF), `tools/XSRFProbe` (CSRF), `tools/FDsploit` (LFI/traversal), and `tools/jwt_tool.py` (JWT checks).
+- [ ] **Multi-channel alerting webhooks**: Slack, Discord, Microsoft Teams, and Telegram dispatchers.
+- [ ] **Parallel stage execution** & **custom HTTP options** (cookies, `-H` headers, `-x` SOCKS5/HTTP proxy).
+
+### Phase 3: Scale, CI/CD & Continuous Recon ([#4](https://github.com/parrotassassin15/parrot-recon/issues/4), [#5](https://github.com/parrotassassin15/parrot-recon/issues/5))
+- [ ] **Scope, scale & CI/CD output**: Multi-target lists (`-l`), out-of-scope exclusions (`-e`), rate limiting (`-rl`), `--resume` checkpointing, and **JSON / SARIF v2.1.0** output.
+- [ ] **Containerization & Rootless Execution**: Official `Dockerfile` + rootless mode (root only for raw-socket Nmap steps) and GitHub Actions CI (`shellcheck` + `py_compile` + `go vet`).
+- [ ] **Continuous Recon & Diff Engine**: Historical scan comparison alerting on newly opened ports or subdomains, backed by SQLite / PostgreSQL.
 
 ---
 
