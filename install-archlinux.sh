@@ -1,4 +1,4 @@
-!/bin/bash
+#!/bin/bash
 
 # banner
 cat << "EOF"                                         
@@ -55,13 +55,7 @@ fi
 echo "$green[+] Installing Tools Required For Parrot-Recon$white"
 
 echo "$red[+] Installing Pacman Packages For Parrot-Recon$white"
-sudo pacman -S nmap hydra nikto amass dirsearch ffuf dirbuster sslyze sublist3r wpscan wafw00f -y
-# nikto refuses to start without XML::Writer, even for plain text output
-sudo pacman -S perl-xml-writer -y
-sudo pacman -S golang-go -y  
-sudo pacman -S install golang -y
-sudo pacman -S lynx -y 
-sudo pacman -S git
+pacman -S --noconfirm --needed nmap hydra nikto amass dirsearch ffuf sslyze sublist3r wpscan wafw00f perl-xml-writer go lynx git curl bind
 
 echo "$red[+] Installing Golang Tools For Parrot-Recon$white"
 go install -v github.com/lukasikic/subzy@latest

@@ -1,4 +1,4 @@
-!/usr/bin/env bash
+#!/usr/bin/env bash
 #
 # Search-engine dorks a domain via lynx and collects the resulting URLs.
 #

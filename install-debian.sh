@@ -44,12 +44,7 @@ fi
 echo "$green[+] Installing Tools Required For Parrot-Recon$white"
 
 echo "$red[+] installing Apt Packages For Parrot-Recon$white"
-sudo apt install nmap hydra nikto amass dirsearch ffuf dirbuster sslyze sublist3r wpscan wafw00f -y
-# nikto refuses to start without XML::Writer, even for plain text output
-sudo apt install libxml-writer-perl -y 
-sudo apt install golang-go -y  
-sudo apt install golang -y
-sudo apt install lynx -y 
+apt-get install -y nmap hydra nikto amass dirsearch ffuf sslyze sublist3r wpscan wafw00f libxml-writer-perl golang-go lynx git curl dnsutils
 
 echo "$red[+] Installing Golang Tools For Parrot-Recon$white"
 go install -v github.com/lukasikic/subzy@latest

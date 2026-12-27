@@ -518,6 +518,9 @@ generate_summary() {
         api_auth_bypass=$(grep -c "unauthenticated 200" "$results_dir/$domain-api-authcheck.txt" 2>/dev/null || echo "0")
     fi
 
+    local scheme_display="N/A (API only)"
+    [ -n "$scheme" ] && scheme_display="$scheme://$domain"
+
     # Build Markdown Summary
     cat << EOF > "$summary_md"
 # Parrot Recon - Scan Summary Report
@@ -525,7 +528,7 @@ generate_summary() {
 **Target Domain:** \`$domain\`  
 **Target IP:** \`$ip_address\`  
 **Scan Type:** \`$type\`  
-**Resolved Scheme:** \`$scheme://$domain\`  
+**Resolved Scheme:** \`$scheme_display\`  
 **Start Time:** $scan_start_date  
 **Finish Time:** $scan_end_date  
 **Scan Duration:** ${scan_duration}s  
@@ -732,8 +735,8 @@ if [ -z "$domain" ] || [ -z "$type" ]; then
 fi
 
 # Sanitize domain format (prevent metacharacter injections)
-if ! [[ "$domain" =~ ^[a-zA-Z0-9.-]+$ ]]; then
-    echo "${red}Invalid domain format: '$domain'. Only alphanumeric, dots, and hyphens are permitted.${reset}"
+if ! [[ "$domain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ]] || [[ "$domain" == *".."* ]]; then
+    echo "${red}Invalid domain format: '$domain'. Only valid hostnames are permitted.${reset}"
     exit 1
 fi
 
@@ -773,7 +776,14 @@ fi
 
 format_newline
 info "Domain Name: $domain"
-ip_address=$(host "$domain" 2>/dev/null | awk '/has address/ { print $4 ; exit }')
+ip_address=""
+if have host; then
+    ip_address=$(host "$domain" 2>/dev/null | awk '/has address/ { print $4 ; exit }')
+elif have dig; then
+    ip_address=$(dig +short A "$domain" 2>/dev/null | grep -E '^[0-9]+\.' | head -n1)
+elif have getent; then
+    ip_address=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{ print $1 ; exit }')
+fi
 if [ -z "$ip_address" ]; then
     err "Could not resolve $domain - check the domain name and your DNS"
     exit 1

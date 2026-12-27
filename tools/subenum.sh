@@ -78,7 +78,7 @@ src_crtsh() {
         curl -s -m 45 "https://crt.sh/?q=%25.$domain&output=json" > "$body"
     fi
     grep -oE '"name_value":"[^"]+"' "$body" 2>/dev/null \
-        | sed 's/"name_value":"//; s/"$//' | tr '\\n' '\n' | sed 's/\\n/\n/g' \
+        | sed 's/"name_value":"//; s/"$//' | sed 's/\\n/\n/g' \
         | filter_domain | sort -u > "$tmp/hit"
     record crt.sh
 }

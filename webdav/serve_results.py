@@ -533,9 +533,13 @@ class ResultsHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_error(500, f"Error reading file: {e}")
                 return
 
-        # Direct static file access
+        # Direct static file access (with realpath containment check)
         clean_path = path.lstrip("/")
-        file_path = os.path.join(self.results_dir, clean_path)
+        base_real = os.path.realpath(self.results_dir)
+        file_path = os.path.realpath(os.path.join(base_real, clean_path))
+        if not (file_path == base_real or file_path.startswith(base_real + os.sep)):
+            self.send_error(403, "Forbidden")
+            return
         if os.path.isfile(file_path):
             try:
                 with open(file_path, "rb") as f:
