@@ -42,6 +42,7 @@ tmp_dir=$(mktemp -d -t parrot-recon.XXXXXX)
 
 # Default options
 server_port=${RECON_PORT:-8098}
+threads=${RECON_THREADS:-10}
 enable_server=0
 enable_udp=0
 mail_recipient=""
@@ -215,6 +216,7 @@ usage() {
     echo "  -H <header>      Custom HTTP header (repeatable; passed to httpx/katana/nuclei/ffuf)"
     echo "  -x <proxy_url>   HTTP/SOCKS5 proxy URL (passed to httpx/katana/nuclei/ffuf)"
     echo "  -R, -rl <n>      Global rate limit (requests/sec for naabu/httpx/katana/nuclei/ffuf)"
+    echo "  -T, --threads <n> Concurrency/threads for subzy/naabu/httpx/katana/nuclei/ffuf (default: 10)"
     echo "  -D, --diff <f>   Baseline findings JSON to diff against in export_reports.py"
     echo "  -r               Resume mode (skip steps with non-empty output in results dir)"
     echo "  -h               Show this help menu"
@@ -230,6 +232,7 @@ usage() {
     echo "  SLACK_WEBHOOK_URL    Slack incoming webhook URL for completion notifications"
     echo "  DISCORD_WEBHOOK_URL  Discord webhook URL for completion notifications"
     echo "  RECON_PORT           Default port for results web server (default: 8098)"
+    echo "  RECON_THREADS        Default concurrency/threads (default: 10)"
     echo "  RECON_SERVER_TOKEN   Bearer/Basic auth token for results web server"
     echo "  CMSMAP_FULL          Set to 1 to enable cmsmap fullscan (-F)"
     exit 0
@@ -472,7 +475,7 @@ web_scan() {
     if require_tool naabu "Fast port sweep (naabu)"; then
         if ! should_skip_resume "naabu port sweep" "$results_dir/$domain-naabu.txt"; then
             step "Starting Fast Port Sweep (naabu)"
-            local -a naabu_args=(-host "$domain" -top-ports 1000 -silent -o "$results_dir/$domain-naabu.txt")
+            local -a naabu_args=(-host "$domain" -top-ports 1000 -c "$threads" -silent -o "$results_dir/$domain-naabu.txt")
             [ "$(id -u)" -ne 0 ] && naabu_args+=(-scan-type c)
             [ -n "$rate_limit" ] && naabu_args+=(-rate "$rate_limit")
             run_step "naabu" naabu "${naabu_args[@]}" \
@@ -552,7 +555,7 @@ web_scan() {
         if ! should_skip_resume "Subdomain takeover (subzy)" "$results_dir/takeover-$domain.txt"; then
             step "Starting Subdomain Takeover Enumeration (subzy)"
             run_step "Subdomain takeover" \
-                subzy run --targets "$sub_file" --hide_fails --verify_ssl > "$results_dir/takeover-$domain.txt" 2>&1 \
+                subzy run --targets "$sub_file" --hide_fails --verify_ssl --concurrency "$threads" > "$results_dir/takeover-$domain.txt" 2>&1 \
                 && saved "Subdomain Takeover Results Saved To: $results_dir/takeover-$domain.txt" "$results_dir/takeover-$domain.txt"
         fi
     fi
@@ -578,10 +581,10 @@ web_scan() {
         if ! should_skip_resume "Live HTTP probing (httpx)" "$httpx_file"; then
             step "Starting Live HTTP Probing (httpx)"
             if [ -s "$resolved_hosts_file" ]; then
-                run_step "httpx" httpx -l "$resolved_hosts_file" -silent -sc -title -td "${pd_http_args[@]}" -o "$httpx_file" \
+                run_step "httpx" httpx -l "$resolved_hosts_file" -t "$threads" -silent -sc -title -td "${pd_http_args[@]}" -o "$httpx_file" \
                     && saved "Live HTTP Probe Results Saved To: $httpx_file" "$httpx_file"
             else
-                run_step "httpx" httpx -u "$target" -silent -sc -title -td "${pd_http_args[@]}" -o "$httpx_file" \
+                run_step "httpx" httpx -u "$target" -t "$threads" -silent -sc -title -td "${pd_http_args[@]}" -o "$httpx_file" \
                     && saved "Live HTTP Probe Results Saved To: $httpx_file" "$httpx_file"
             fi
         fi
@@ -599,10 +602,10 @@ web_scan() {
         if ! should_skip_resume "JS & endpoint crawling (katana)" "$katana_file"; then
             step "Starting JS & Endpoint Crawling (katana)"
             if [ -s "$live_urls_file" ]; then
-                run_step "katana" katana -list "$live_urls_file" -d 2 -jc -silent "${pd_http_args[@]}" -o "$katana_file" \
+                run_step "katana" katana -list "$live_urls_file" -c "$threads" -d 2 -jc -silent "${pd_http_args[@]}" -o "$katana_file" \
                     && saved "Katana Crawl Results Saved To: $katana_file" "$katana_file"
             else
-                run_step "katana" katana -u "$target" -d 2 -jc -silent "${pd_http_args[@]}" -o "$katana_file" \
+                run_step "katana" katana -u "$target" -c "$threads" -d 2 -jc -silent "${pd_http_args[@]}" -o "$katana_file" \
                     && saved "Katana Crawl Results Saved To: $katana_file" "$katana_file"
             fi
         fi
@@ -627,15 +630,6 @@ web_scan() {
         fi
     fi
 
-    if require_tool nikto "Nikto scan"; then
-        if ! should_skip_resume "Nikto scan" "$results_dir/nikto-$domain.txt"; then
-            step "Starting Nikto Scan"
-            rm -f "$results_dir/nikto-$domain.txt"
-            run_step "Nikto" nikto -h "$domain" -Format txt -o "$results_dir/nikto-$domain" \
-                && saved "Nikto Scan Saved To: $results_dir/nikto-$domain.txt" "$results_dir/nikto-$domain.txt"
-        fi
-    fi
-
     if require_tool cmsmap "CMS enumeration"; then
         if ! should_skip_resume "CMS enumeration" "$results_dir/cmsenum-$domain.txt"; then
             step "Starting CMS Enumeration"
@@ -647,43 +641,85 @@ web_scan() {
         fi
     fi
 
-    if require_tool sslyze "SSL scans"; then
-        step "Starting SSL Scans"
-        if ! should_skip_resume "sslyze full scan" "$results_dir/$domain-sslyze-regular.txt"; then
-            run_sslyze "sslyze full scan" "$results_dir/$domain-sslyze-regular.txt" "$domain" \
-                && saved "Regular SSL Scan Saved To: $results_dir/$domain-sslyze-regular.txt" "$results_dir/$domain-sslyze-regular.txt"
-        fi
-        if ! should_skip_resume "sslyze heartbleed" "$results_dir/$domain-sslyze-heartbleed.txt"; then
-            run_sslyze "sslyze heartbleed" "$results_dir/$domain-sslyze-heartbleed.txt" --heartbleed "$domain" \
-                && saved "HeartBleed Scan Saved To: $results_dir/$domain-sslyze-heartbleed.txt" "$results_dir/$domain-sslyze-heartbleed.txt"
-        fi
-        if ! should_skip_resume "sslyze robot" "$results_dir/$domain-sslyze-robot.txt"; then
-            run_sslyze "sslyze robot" "$results_dir/$domain-sslyze-robot.txt" --robot "$domain" \
-                && saved "Robot Scan Saved To: $results_dir/$domain-sslyze-robot.txt" "$results_dir/$domain-sslyze-robot.txt"
+    # Independent post-httpx HTTP/TLS scanners run concurrently
+    local nikto_pid="" nikto_rc_file="$tmp_dir/nikto.rc" nikto_log="$tmp_dir/nikto.log"
+    if require_tool nikto "Nikto scan"; then
+        if ! should_skip_resume "Nikto scan" "$results_dir/nikto-$domain.txt"; then
+            step "Starting Nikto Scan (background)"
+            rm -f "$results_dir/nikto-$domain.txt"
+            (
+                nikto -h "$domain" -Format txt -o "$results_dir/nikto-$domain" >"$nikto_log" 2>&1
+                echo $? > "$nikto_rc_file"
+            ) &
+            nikto_pid=$!
         fi
     fi
 
+    local sslyze_pid="" sslyze_rc_file="$tmp_dir/sslyze.rc" sslyze_log="$tmp_dir/sslyze.log"
+    local do_sslyze_regular=0 do_sslyze_heartbleed=0 do_sslyze_robot=0
+    if require_tool sslyze "SSL scans"; then
+        should_skip_resume "sslyze full scan" "$results_dir/$domain-sslyze-regular.txt" || do_sslyze_regular=1
+        should_skip_resume "sslyze heartbleed" "$results_dir/$domain-sslyze-heartbleed.txt" || do_sslyze_heartbleed=1
+        should_skip_resume "sslyze robot" "$results_dir/$domain-sslyze-robot.txt" || do_sslyze_robot=1
+        if [ "$do_sslyze_regular" -eq 1 ] || [ "$do_sslyze_heartbleed" -eq 1 ] || [ "$do_sslyze_robot" -eq 1 ]; then
+            step "Starting SSL Scans (background)"
+            (
+                local s_rc=0
+                if [ "$do_sslyze_regular" -eq 1 ]; then
+                    sslyze "$domain" > "$results_dir/$domain-sslyze-regular.txt" 2>&1 || true
+                    grep -q 'SCAN RESULTS' "$results_dir/$domain-sslyze-regular.txt" || s_rc=1
+                fi
+                if [ "$do_sslyze_heartbleed" -eq 1 ]; then
+                    sslyze --heartbleed "$domain" > "$results_dir/$domain-sslyze-heartbleed.txt" 2>&1 || true
+                    grep -q 'SCAN RESULTS' "$results_dir/$domain-sslyze-heartbleed.txt" || s_rc=1
+                fi
+                if [ "$do_sslyze_robot" -eq 1 ]; then
+                    sslyze --robot "$domain" > "$results_dir/$domain-sslyze-robot.txt" 2>&1 || true
+                    grep -q 'SCAN RESULTS' "$results_dir/$domain-sslyze-robot.txt" || s_rc=1
+                fi
+                echo "$s_rc" > "$sslyze_rc_file"
+            ) >"$sslyze_log" 2>&1 &
+            sslyze_pid=$!
+        fi
+    fi
+
+    local nuclei_pid="" nuclei_rc_file="$tmp_dir/nuclei.rc" nuclei_log="$tmp_dir/nuclei.log"
     if require_tool nuclei "Nuclei scans"; then
         if ! should_skip_resume "Nuclei scans" "$results_dir/nuclei-$domain.txt"; then
-            step "Starting Nuclei Scans"
-            run_step "nuclei" nuclei -u "$target" "${pd_http_args[@]}" -o "$results_dir/nuclei-$domain.txt" \
-                && saved "Nuclei Scans Saved To: $results_dir/nuclei-$domain.txt" "$results_dir/nuclei-$domain.txt"
+            step "Starting Nuclei Scans (background)"
+            (
+                nuclei -u "$target" -c "$threads" "${pd_http_args[@]}" -o "$results_dir/nuclei-$domain.txt" >"$nuclei_log" 2>&1
+                echo $? > "$nuclei_rc_file"
+            ) &
+            nuclei_pid=$!
         fi
     fi
 
+    local shcheck_cors_pid="" shcheck_cors_rc_file="$tmp_dir/shcheck-cors.rc" shcheck_cors_log="$tmp_dir/shcheck-cors.log"
+    local shcheck_rc_file="$tmp_dir/shcheck.rc" cors_rc_file="$tmp_dir/cors.rc"
+    local do_shcheck=0 do_cors=0
     if require_tool python3 "Secure headers check"; then
-        if ! should_skip_resume "Secure headers check" "$results_dir/$domain-shcheck.txt"; then
-            step "Starting Secure Headers Check"
-            run_step "shcheck" \
-                bash -c 'python3 "$1" "$2" > "$3" 2>&1' _ "$tools_dir/shcheck.py" "$target" "$results_dir/$domain-shcheck.txt" \
-                && saved "Shcheck Results Saved To: $results_dir/$domain-shcheck.txt" "$results_dir/$domain-shcheck.txt"
-        fi
-
-        if ! should_skip_resume "CORS enumeration" "$results_dir/$domain-cors.csv"; then
-            step "Starting CORS Enumeration"
-            run_step "cors_scanner" \
-                python3 "$tools_dir/cors_scanner.py" -u "$target" -csv "$results_dir/$domain-cors.csv" \
-                && saved "CORS Enumeration Results Saved To: $results_dir/$domain-cors.csv" "$results_dir/$domain-cors.csv"
+        should_skip_resume "Secure headers check" "$results_dir/$domain-shcheck.txt" || do_shcheck=1
+        should_skip_resume "CORS enumeration" "$results_dir/$domain-cors.csv" || do_cors=1
+        if [ "$do_shcheck" -eq 1 ] || [ "$do_cors" -eq 1 ]; then
+            step "Starting Secure Headers & CORS Checks (background)"
+            (
+                local sc_rc=0 sub_rc=0
+                if [ "$do_shcheck" -eq 1 ]; then
+                    sub_rc=0
+                    python3 "$tools_dir/shcheck.py" "$target" > "$results_dir/$domain-shcheck.txt" 2>&1 || sub_rc=$?
+                    echo "$sub_rc" > "$shcheck_rc_file"
+                    [ "$sub_rc" -eq 0 ] || sc_rc=1
+                fi
+                if [ "$do_cors" -eq 1 ]; then
+                    sub_rc=0
+                    python3 "$tools_dir/cors_scanner.py" -u "$target" -csv "$results_dir/$domain-cors.csv" || sub_rc=$?
+                    echo "$sub_rc" > "$cors_rc_file"
+                    [ "$sub_rc" -eq 0 ] || sc_rc=1
+                fi
+                echo "$sc_rc" > "$shcheck_cors_rc_file"
+            ) >"$shcheck_cors_log" 2>&1 &
+            shcheck_cors_pid=$!
         fi
     fi
 
@@ -701,16 +737,116 @@ web_scan() {
         headi_bin=$(command -v headi)
     fi
 
+    local headi_pid="" headi_rc_file="$tmp_dir/headi.rc" headi_log="$tmp_dir/headi.log"
     if [ -n "$headi_bin" ]; then
         if ! should_skip_resume "HTTP header injection" "$results_dir/headi-$domain.txt"; then
-            step "Starting HTTP HEADER INJECTION Enumeration"
-            run_step "headi" \
-                bash -c '"$1" -u "$2" > "$3" 2>&1' _ "$headi_bin" "$target/" "$results_dir/headi-$domain.txt" \
-                && saved "HTTP HEADER INJECTION Results Saved To: $results_dir/headi-$domain.txt" "$results_dir/headi-$domain.txt"
+            step "Starting HTTP HEADER INJECTION Enumeration (background)"
+            (
+                "$headi_bin" -u "$target/" > "$results_dir/headi-$domain.txt" 2>&1
+                echo $? > "$headi_rc_file"
+            ) >"$headi_log" 2>&1 &
+            headi_pid=$!
         fi
     else
         warn "Skipping HTTP header injection: headi is not built (re-run the install script)"
         skipped_steps+=("HTTP header injection (missing: headi)")
+    fi
+
+    if [ -n "$nikto_pid" ]; then
+        wait "$nikto_pid" || true
+        local nikto_rc=1
+        [ -s "$nikto_rc_file" ] && nikto_rc=$(cat "$nikto_rc_file")
+        if [ "$nikto_rc" -eq 0 ]; then
+            saved "Nikto Scan Saved To: $results_dir/nikto-$domain.txt" "$results_dir/nikto-$domain.txt"
+        else
+            [ -s "$nikto_log" ] && cat "$nikto_log"
+            err "Nikto failed (exit $nikto_rc)"
+            failed_steps+=("Nikto")
+        fi
+    fi
+
+    if [ -n "$sslyze_pid" ]; then
+        wait "$sslyze_pid" || true
+        local sslyze_rc=1
+        [ -s "$sslyze_rc_file" ] && sslyze_rc=$(cat "$sslyze_rc_file")
+        [ "$sslyze_rc" -ne 0 ] && [ -s "$sslyze_log" ] && cat "$sslyze_log"
+        if [ "$do_sslyze_regular" -eq 1 ]; then
+            if grep -q 'SCAN RESULTS' "$results_dir/$domain-sslyze-regular.txt" 2>/dev/null; then
+                saved "Regular SSL Scan Saved To: $results_dir/$domain-sslyze-regular.txt" "$results_dir/$domain-sslyze-regular.txt"
+            else
+                err "sslyze full scan failed (no scan results in report)"
+                failed_steps+=("sslyze full scan")
+            fi
+        fi
+        if [ "$do_sslyze_heartbleed" -eq 1 ]; then
+            if grep -q 'SCAN RESULTS' "$results_dir/$domain-sslyze-heartbleed.txt" 2>/dev/null; then
+                saved "HeartBleed Scan Saved To: $results_dir/$domain-sslyze-heartbleed.txt" "$results_dir/$domain-sslyze-heartbleed.txt"
+            else
+                err "sslyze heartbleed failed (no scan results in report)"
+                failed_steps+=("sslyze heartbleed")
+            fi
+        fi
+        if [ "$do_sslyze_robot" -eq 1 ]; then
+            if grep -q 'SCAN RESULTS' "$results_dir/$domain-sslyze-robot.txt" 2>/dev/null; then
+                saved "Robot Scan Saved To: $results_dir/$domain-sslyze-robot.txt" "$results_dir/$domain-sslyze-robot.txt"
+            else
+                err "sslyze robot failed (no scan results in report)"
+                failed_steps+=("sslyze robot")
+            fi
+        fi
+    fi
+
+    if [ -n "$nuclei_pid" ]; then
+        wait "$nuclei_pid" || true
+        local nuclei_rc=1
+        [ -s "$nuclei_rc_file" ] && nuclei_rc=$(cat "$nuclei_rc_file")
+        if [ "$nuclei_rc" -eq 0 ]; then
+            saved "Nuclei Scans Saved To: $results_dir/nuclei-$domain.txt" "$results_dir/nuclei-$domain.txt"
+        else
+            [ -s "$nuclei_log" ] && cat "$nuclei_log"
+            err "nuclei failed (exit $nuclei_rc)"
+            failed_steps+=("nuclei")
+        fi
+    fi
+
+    if [ -n "$shcheck_cors_pid" ]; then
+        wait "$shcheck_cors_pid" || true
+        local shcheck_cors_rc=1
+        [ -s "$shcheck_cors_rc_file" ] && shcheck_cors_rc=$(cat "$shcheck_cors_rc_file")
+        [ "$shcheck_cors_rc" -ne 0 ] && [ -s "$shcheck_cors_log" ] && cat "$shcheck_cors_log"
+        if [ "$do_shcheck" -eq 1 ]; then
+            local shcheck_rc=1
+            [ -s "$shcheck_rc_file" ] && shcheck_rc=$(cat "$shcheck_rc_file")
+            if [ "$shcheck_rc" -eq 0 ]; then
+                saved "Shcheck Results Saved To: $results_dir/$domain-shcheck.txt" "$results_dir/$domain-shcheck.txt"
+            else
+                err "shcheck failed (exit $shcheck_rc)"
+                failed_steps+=("shcheck")
+            fi
+        fi
+        if [ "$do_cors" -eq 1 ]; then
+            local cors_rc=1
+            [ -s "$cors_rc_file" ] && cors_rc=$(cat "$cors_rc_file")
+            if [ "$cors_rc" -eq 0 ]; then
+                saved "CORS Enumeration Results Saved To: $results_dir/$domain-cors.csv" "$results_dir/$domain-cors.csv"
+            else
+                err "cors_scanner failed (exit $cors_rc)"
+                failed_steps+=("cors_scanner")
+            fi
+        fi
+    fi
+
+    if [ -n "$headi_pid" ]; then
+        wait "$headi_pid" || true
+        local headi_rc=1
+        [ -s "$headi_rc_file" ] && headi_rc=$(cat "$headi_rc_file")
+        if [ "$headi_rc" -eq 0 ]; then
+            saved "HTTP HEADER INJECTION Results Saved To: $results_dir/headi-$domain.txt" "$results_dir/headi-$domain.txt"
+        else
+            [ -s "$headi_log" ] && cat "$headi_log"
+            err "headi failed (exit $headi_rc)"
+            failed_steps+=("headi")
+        fi
     fi
 
     if [ -n "$wordlist" ]; then
@@ -720,7 +856,7 @@ web_scan() {
         elif have ffuf; then
             if ! should_skip_resume "Content discovery (ffuf)" "$results_dir/$domain-content-discovery.json"; then
                 step "Starting Content Discovery (ffuf)"
-                run_step "ffuf" ffuf -u "$target/FUZZ" -w "$wordlist" "${ffuf_http_args[@]}" \
+                run_step "ffuf" ffuf -u "$target/FUZZ" -w "$wordlist" -t "$threads" "${ffuf_http_args[@]}" \
                     -mc 200,201,204,301,302,307,401,403 \
                     -o "$results_dir/$domain-content-discovery.json" -of json \
                     && saved "Content Discovery Saved To: $results_dir/$domain-content-discovery.json" "$results_dir/$domain-content-discovery.json"
@@ -1043,7 +1179,7 @@ fix_permissions() {
 # Entry point
 # ---------------------------------------------------------------------------
 
-# Normalize -rl / --rate-limit / --resume / --diff before getopts
+# Normalize -rl / --rate-limit / --resume / --diff / --threads before getopts
 normalized_args=()
 for arg in "$@"; do
     case "$arg" in
@@ -1051,12 +1187,14 @@ for arg in "$@"; do
         --resume)         normalized_args+=("-r") ;;
         --diff)           normalized_args+=("-D") ;;
         --diff=*)         normalized_args+=("-D" "${arg#--diff=}") ;;
+        --threads)        normalized_args+=("-T") ;;
+        --threads=*)      normalized_args+=("-T" "${arg#--threads=}") ;;
         *)                normalized_args+=("$arg") ;;
     esac
 done
 set -- "${normalized_args[@]}"
 
-while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:D:rsuh" opt; do
+while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:D:T:rsuh" opt; do
     case ${opt} in
         d )
             domain=${OPTARG}
@@ -1103,6 +1241,9 @@ while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:D:rsuh" opt; do
         D )
             diff_file=${OPTARG}
             ;;
+        T )
+            threads=${OPTARG}
+            ;;
         r )
             resume_mode=1
             ;;
@@ -1131,6 +1272,11 @@ if [ -n "$rate_limit" ] && ! [[ "$rate_limit" =~ ^[1-9][0-9]*$ ]]; then
     exit 1
 fi
 
+if ! [[ "$threads" =~ ^[1-9][0-9]*$ ]]; then
+    echo "${red}Invalid threads (-T/--threads): '$threads' (must be a positive integer).${reset}"
+    exit 1
+fi
+
 if [ -n "$exclude_file" ] && [ ! -f "$exclude_file" ]; then
     echo "${red}Exclude file not found: $exclude_file${reset}"
     exit 1
@@ -1153,6 +1299,7 @@ if [ -n "$target_list" ]; then
         [ -n "$exclude_file" ] && child_args+=(-e "$exclude_file")
         [ -n "$proxy_url" ] && child_args+=(-x "$proxy_url")
         [ -n "$rate_limit" ] && child_args+=(-R "$rate_limit")
+        child_args+=(-T "$threads")
         [ "$resume_mode" -eq 1 ] && child_args+=(-r)
         for h in "${http_headers[@]}"; do child_args+=(-H "$h"); done
         "$0" "${child_args[@]}" || list_rc=1

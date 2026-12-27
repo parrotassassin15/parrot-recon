@@ -352,5 +352,30 @@ class TestServeResults(unittest.TestCase):
         self.assertEqual(status_query, 200)
 
 
+class TestParrotReconCLI(unittest.TestCase):
+    """Tests for parrot-recon.sh CLI flags."""
+
+    SCRIPT = str(REPO_ROOT / "parrot-recon.sh")
+
+    def test_help_lists_threads_flag(self) -> None:
+        proc = subprocess.run(
+            ["bash", self.SCRIPT, "-h"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("-T, --threads", proc.stdout)
+
+    def test_invalid_threads_zero_exits_nonzero(self) -> None:
+        proc = subprocess.run(
+            ["bash", self.SCRIPT, "-d", "example.com", "-t", "WEB", "-T", "0"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

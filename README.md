@@ -127,6 +127,7 @@ sudo ./parrot-recon.sh -d <domain> -t <WEB|API|ALL> [options]
 | `-H` | Custom HTTP header (repeatable) for `httpx`/`katana`/`nuclei`/`ffuf`. | — |
 | `-x` | HTTP/SOCKS5 proxy URL for web scanners. | — |
 | `-R`, `-rl` | Global rate limit (requests/sec for `naabu`/`httpx`/`katana`/`nuclei`/`ffuf`). | — |
+| `-T`, `--threads <n>` | Concurrency / thread count for scanners. | `10` (or `$RECON_THREADS`) |
 | `-D`, `--diff` | Compare current scan results against a previous baseline (`--diff` in `export_reports.py`). | — |
 | `-r` | Resume mode (skip steps with existing non-empty output). | Off |
 | `-h` | Show help and exit. | — |
@@ -145,6 +146,7 @@ sudo ./parrot-recon.sh -d <domain> -t <WEB|API|ALL> [options]
 | `SMTP_TLS` | TLS mode: `starttls` (default), `ssl`, `none`, or `auto`. |
 | `MAIL_TO` | Default recipient email address if `-m` is omitted. |
 | `RECON_PORT` | Default listening port for `serve_results.py` (default: `8098`). |
+| `RECON_THREADS` | Default concurrency / thread count if `-T` / `--threads` is omitted (default: `10`). |
 | `RECON_SERVER_TOKEN` | Optional authentication token for `serve_results.py` (`Authorization: Bearer <token>` or `?token=`). |
 | `SLACK_WEBHOOK_URL` | Slack incoming webhook URL for scan completion alerts. |
 | `DISCORD_WEBHOOK_URL` | Discord webhook URL for scan completion alerts. |
