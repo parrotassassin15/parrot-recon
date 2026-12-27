@@ -1125,6 +1125,187 @@ class TestNetworkEnum(unittest.TestCase):
             self.assertEqual(report["summary"]["by_severity"]["low"], 1)
             self.assertEqual({f["tool"] for f in report["findings"]}, {"network_enum"})
 
+    def test_local_mock_ftp_redis_and_docker_probes(self) -> None:
+        import http.server
+        import network_enum
+
+        class _MockFTPHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                self.request.sendall(b"220 mock FTP server ready\r\n")
+                buf = b""
+                while True:
+                    chunk = self.request.recv(1024)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\r\n" in buf:
+                        line, buf = buf.split(b"\r\n", 1)
+                        cmd = line.decode("ascii", errors="replace").upper()
+                        if cmd.startswith("USER "):
+                            self.request.sendall(b"331 Please specify the password.\r\n")
+                        elif cmd.startswith("PASS "):
+                            self.request.sendall(b"230 Login successful.\r\n")
+                        elif cmd.startswith("QUIT"):
+                            self.request.sendall(b"221 Goodbye.\r\n")
+                            return
+
+        class _MockRedisHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                data = self.request.recv(1024)
+                if b"PING" in data.upper():
+                    self.request.sendall(b"+PONG\r\n")
+
+        class _MockDockerHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/version":
+                    body = json.dumps({"ApiVersion": "1.43", "Version": "24.0.7"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        ftp_srv = _TestTCPServer(("127.0.0.1", 0), _MockFTPHandler)
+        redis_srv = _TestTCPServer(("127.0.0.1", 0), _MockRedisHandler)
+        docker_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockDockerHandler)
+
+        servers = [ftp_srv, redis_srv, docker_srv]
+        for srv in servers:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        try:
+            ftp_findings = network_enum.probe_ftp("127.0.0.1", ftp_srv.server_address[1], timeout=2.0)
+            redis_findings = network_enum.probe_redis("127.0.0.1", redis_srv.server_address[1], timeout=2.0)
+            docker_findings = network_enum.probe_docker_api("127.0.0.1", docker_srv.server_address[1], timeout=2.0)
+        finally:
+            for srv in servers:
+                srv.shutdown()
+                srv.server_close()
+
+        self.assertTrue(
+            any(f["severity"] == "high" and "Anonymous FTP" in f["title"] for f in ftp_findings),
+            ftp_findings,
+        )
+        self.assertEqual(len(redis_findings), 1)
+        self.assertEqual(redis_findings[0]["severity"], "high")
+        self.assertIn("Unauthenticated Redis", redis_findings[0]["title"])
+
+        self.assertEqual(len(docker_findings), 1)
+        self.assertEqual(docker_findings[0]["severity"], "critical")
+        self.assertIn("Unauthenticated Docker API", docker_findings[0]["title"])
+
+    def test_manual_commands_and_extra_http_urls_generation(self) -> None:
+        import network_enum
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results_dir = Path(tmp)
+            (results_dir / "example.com-tcp-scan.nmap").write_text(
+                "Nmap scan report for app.example.com\n"
+                "21/tcp open ftp\n"
+                "22/tcp open ssh\n"
+                "80/tcp open http nginx\n"
+                "443/tcp open https nginx\n"
+                "3000/tcp open ppp\n"
+                "6379/tcp open redis\n"
+                "8443/tcp open ssl/http\n"
+                "9099/tcp open http-proxy\n",
+                encoding="utf-8",
+            )
+            (results_dir / "example.com-udp-scan.nmap").write_text(
+                "Nmap scan report for ns1.example.com\n"
+                "161/udp open snmp\n",
+                encoding="utf-8",
+            )
+
+            services = network_enum.parse_open_services(results_dir, "example.com")
+            details = network_enum.parse_open_service_details(results_dir, "example.com")
+            manual_path = network_enum.write_manual_commands("example.com", results_dir, services, details)
+            extra_urls_path = network_enum.write_extra_http_urls("example.com", results_dir, services, details)
+
+            manual_text = manual_path.read_text(encoding="utf-8")
+            self.assertIn("ftp app.example.com 21", manual_text)
+            self.assertIn("ssh -v -p 22 app.example.com", manual_text)
+            self.assertIn("redis-cli -h app.example.com -p 6379 ping", manual_text)
+            self.assertIn("snmpwalk -v2c -c public ns1.example.com:161", manual_text)
+
+            extra_urls = extra_urls_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                extra_urls,
+                [
+                    "http://app.example.com:3000",
+                    "https://app.example.com:8443",
+                    "http://app.example.com:9099",
+                ],
+            )
+
+
+class TestPatternHighlighter(unittest.TestCase):
+    """Tests for tools/pattern_highlighter.py."""
+
+    SCRIPT = str(REPO_ROOT / "tools" / "pattern_highlighter.py")
+
+    def test_extracts_and_deduplicates_high_signal_patterns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            results_dir = Path(tmp)
+            (results_dir / "nuclei-example.com.txt").write_text(
+                "[CVE-2023-1234] [CRITICAL] https://example.com/api\n"
+                "[CVE-2023-1234] [CRITICAL] https://example.com/api\n"
+                "info: benign status line\n",
+                encoding="utf-8",
+            )
+            (results_dir / "example.com-net-services.txt").write_text(
+                "[HIGH] [redis] Unauthenticated Redis | 127.0.0.1:6379/tcp | PING returned +PONG\n"
+                "[MEDIUM] [memcached] Exposed Memcached | 127.0.0.1:11211/tcp | exposed stats\n"
+                "[LOW] [smtp] VRFY returned 250 ok\n"
+                "SNMPv1 community public\n",
+                encoding="utf-8",
+            )
+            # Excluded files must not be scanned
+            (results_dir / "example.com-findings.json").write_text(
+                '{"title": "CRITICAL SHOULD_BE_EXCLUDED"}\n',
+                encoding="utf-8",
+            )
+            (results_dir / "example.com-patterns.txt").write_text(
+                "CRITICAL OLD_PATTERN_SHOULD_BE_OVERWRITTEN\n",
+                encoding="utf-8",
+            )
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    self.SCRIPT,
+                    "--domain",
+                    "example.com",
+                    "--results-dir",
+                    str(results_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            patterns_path = results_dir / "example.com-patterns.txt"
+            self.assertTrue(patterns_path.is_file())
+            content = patterns_path.read_text(encoding="utf-8")
+
+            self.assertIn("## nuclei-example.com.txt (1)", content)
+            self.assertIn("## example.com-net-services.txt (4)", content)
+            self.assertEqual(content.count("CVE-2023-1234"), 1)
+            self.assertIn("Unauthenticated Redis", content)
+            self.assertIn("Exposed Memcached", content)
+            self.assertIn("VRFY returned 250 ok", content)
+            self.assertIn("SNMPv1 community public", content)
+            self.assertNotIn("benign status line", content)
+            self.assertNotIn("SHOULD_BE_EXCLUDED", content)
+            self.assertNotIn("OLD_PATTERN_SHOULD_BE_OVERWRITTEN", content)
+
 
 class TestCveLookup(unittest.TestCase):
     """Tests for tools/cve_lookup.py and export_reports integration."""

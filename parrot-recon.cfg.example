@@ -13,6 +13,9 @@
 # Global rate limit in requests/sec for naabu/httpx/katana/nuclei/ffuf (unset = unlimited)
 # RATE_LIMIT=50
 
+# Per-step timeout in seconds for external commands (unset = no timeout)
+# STEP_TIMEOUT=600
+
 # Set to 1 to run in passive-only mode (equivalent to --passive; skips active/intrusive checks)
 # PASSIVE_ONLY=0
 

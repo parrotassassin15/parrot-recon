@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Network service enumeration for open ports (SMTP, SNMP, SMB, LDAP)."""
+"""Network service enumeration for open ports (FTP, SSH, SMTP, SNMP, SMB, LDAP, Redis, Memcached, ES, Docker)."""
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import re
 import shutil
@@ -18,7 +19,8 @@ CMD_TIMEOUT = 6.0
 SYS_DESCR_OID = (1, 3, 6, 1, 2, 1, 1, 1, 0)
 
 NMAP_REPORT_RE = re.compile(r"^Nmap scan report for\s+(\S+)", re.IGNORECASE)
-NMAP_OPEN_PORT_RE = re.compile(r"^(\d+)/(tcp|udp)\s+open\b", re.IGNORECASE)
+NMAP_OPEN_PORT_RE = re.compile(r"^(\d+)/(tcp|udp)\s+open\b(?:\s+(\S+))?", re.IGNORECASE)
+EXTRA_HTTP_PORTS = {3000, 5000, 8000, 8080, 8443, 8888, 9000, 9090}
 
 
 def read_lines(path: Path) -> list[str]:
@@ -66,6 +68,28 @@ def parse_open_services(results_dir: Path, domain: str) -> list[tuple[str, int, 
                 services.append(key)
 
     return services
+
+
+def parse_open_service_details(results_dir: Path, domain: str) -> dict[tuple[str, int, str], str]:
+    """Return mapping of (host, port, proto) -> nmap service name (empty string if unknown)."""
+    details: dict[tuple[str, int, str], str] = {}
+    for nmap_name in (f"{domain}-tcp-scan.nmap", f"{domain}-udp-scan.nmap"):
+        nmap_path = results_dir / nmap_name
+        current_host = domain
+        for line in read_lines(nmap_path):
+            rep = NMAP_REPORT_RE.match(line)
+            if rep:
+                current_host = rep.group(1).strip()
+                continue
+            match = NMAP_OPEN_PORT_RE.match(line)
+            if match:
+                port = int(match.group(1))
+                proto = match.group(2).lower()
+                svc = (match.group(3) or "").strip().lower()
+                key = (current_host, port, proto)
+                if key not in details or (svc and not details[key]):
+                    details[key] = svc
+    return details
 
 
 def _read_smtp_reply(sock: socket.socket) -> str:
@@ -295,6 +319,324 @@ def probe_snmp(host: str, port: int = 161, timeout: float = SOCKET_TIMEOUT) -> l
     return findings
 
 
+def probe_ftp(host: str, port: int = 21, timeout: float = SOCKET_TIMEOUT) -> list[dict[str, str]]:
+    """Grab FTP banner and check anonymous login (USER anonymous / PASS anonymous@)."""
+    findings: list[dict[str, str]] = []
+    sock: socket.socket | None = None
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        sock.settimeout(timeout)
+        banner = _read_smtp_reply(sock)
+        if not banner:
+            return findings
+
+        findings.append(
+            {
+                "category": "ftp",
+                "severity": "info",
+                "title": "FTP Service Banner",
+                "target": f"{host}:{port}/tcp",
+                "detail": f"banner={banner.splitlines()[0]}",
+            }
+        )
+
+        sock.sendall(b"USER anonymous\r\n")
+        user_resp = _read_smtp_reply(sock)
+        sock.sendall(b"PASS anonymous@\r\n")
+        pass_resp = _read_smtp_reply(sock)
+        try:
+            sock.sendall(b"QUIT\r\n")
+        except OSError:
+            pass
+
+        pass_first = pass_resp.splitlines()[0] if pass_resp else ""
+        if pass_first.startswith("230"):
+            findings.append(
+                {
+                    "category": "ftp",
+                    "severity": "high",
+                    "title": "Anonymous FTP Login Allowed",
+                    "target": f"{host}:{port}/tcp",
+                    "detail": f"USER anonymous -> {user_resp.splitlines()[0] if user_resp else 'none'} | PASS -> {pass_first}",
+                }
+            )
+    except OSError:
+        return findings
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return findings
+
+
+def probe_ssh(host: str, port: int = 22, timeout: float = SOCKET_TIMEOUT) -> list[dict[str, str]]:
+    """Grab SSH banner with a short timeout."""
+    findings: list[dict[str, str]] = []
+    sock: socket.socket | None = None
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        sock.settimeout(timeout)
+        data = sock.recv(1024)
+        banner = data.decode("latin-1", errors="replace").strip()
+        if banner:
+            findings.append(
+                {
+                    "category": "ssh",
+                    "severity": "info",
+                    "title": "SSH Service Banner",
+                    "target": f"{host}:{port}/tcp",
+                    "detail": f"banner={banner.splitlines()[0]}",
+                }
+            )
+    except OSError:
+        return findings
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return findings
+
+
+def _tcp_send_recv(host: str, port: int, payload: bytes, timeout: float = SOCKET_TIMEOUT) -> str:
+    """Send a small TCP payload and read the response."""
+    sock: socket.socket | None = None
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        sock.settimeout(timeout)
+        sock.sendall(payload)
+        chunks: list[bytes] = []
+        while True:
+            try:
+                data = sock.recv(4096)
+            except (socket.timeout, TimeoutError, OSError):
+                break
+            if not data:
+                break
+            chunks.append(data)
+            if len(data) < 4096 or sum(len(c) for c in chunks) > 16384:
+                break
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def probe_redis(host: str, port: int = 6379, timeout: float = SOCKET_TIMEOUT) -> list[dict[str, str]]:
+    """Check for unauthenticated Redis via PING."""
+    resp = _tcp_send_recv(host, port, b"PING\r\n", timeout=timeout)
+    if "+PONG" in resp:
+        return [
+            {
+                "category": "redis",
+                "severity": "high",
+                "title": "Unauthenticated Redis",
+                "target": f"{host}:{port}/tcp",
+                "detail": f"PING returned {resp.splitlines()[0].strip()}",
+            }
+        ]
+    return []
+
+
+def probe_memcached(host: str, port: int = 11211, timeout: float = SOCKET_TIMEOUT) -> list[dict[str, str]]:
+    """Check for exposed Memcached via stats command."""
+    resp = _tcp_send_recv(host, port, b"stats\r\n", timeout=timeout)
+    if "STAT pid" in resp:
+        stat_lines = [ln.strip() for ln in resp.splitlines() if ln.startswith("STAT ")]
+        return [
+            {
+                "category": "memcached",
+                "severity": "medium",
+                "title": "Exposed Memcached",
+                "target": f"{host}:{port}/tcp",
+                "detail": "; ".join(stat_lines[:5]),
+            }
+        ]
+    return []
+
+
+def _http_get(host: str, port: int, path: str, timeout: float = SOCKET_TIMEOUT) -> tuple[int, str]:
+    """Perform a plain HTTP GET request and return (status_code, body)."""
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn.request("GET", path, headers={"Host": f"{host}:{port}", "Connection": "close"})
+        resp = conn.getresponse()
+        body = resp.read(32768).decode("utf-8", errors="replace")
+        return resp.status, body
+    except (OSError, http.client.HTTPException):
+        return 0, ""
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def probe_elasticsearch(host: str, port: int = 9200, timeout: float = SOCKET_TIMEOUT) -> list[dict[str, str]]:
+    """Check for unauthenticated Elasticsearch via GET /_cat/indices?v."""
+    status, body = _http_get(host, port, "/_cat/indices?v", timeout=timeout)
+    if status == 200:
+        preview = "; ".join(ln.strip() for ln in body.splitlines()[:5] if ln.strip())
+        return [
+            {
+                "category": "elasticsearch",
+                "severity": "high",
+                "title": "Unauthenticated Elasticsearch",
+                "target": f"http://{host}:{port}/_cat/indices?v",
+                "detail": f"HTTP 200: {preview or 'indices endpoint accessible'}",
+            }
+        ]
+    return []
+
+
+def probe_docker_api(host: str, port: int = 2375, timeout: float = SOCKET_TIMEOUT) -> list[dict[str, str]]:
+    """Check for unauthenticated Docker API via GET /version."""
+    status, body = _http_get(host, port, "/version", timeout=timeout)
+    if status == 200 and body:
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError:
+            return []
+        if isinstance(data, dict) and "ApiVersion" in data:
+            return [
+                {
+                    "category": "docker",
+                    "severity": "critical",
+                    "title": "Unauthenticated Docker API",
+                    "target": f"http://{host}:{port}/version",
+                    "detail": f"ApiVersion={data.get('ApiVersion')} Version={data.get('Version', 'unknown')}",
+                }
+            ]
+    return []
+
+
+def _is_https_service(port: int, service_name: str) -> bool:
+    """Heuristic for whether a discovered port/service uses TLS."""
+    svc = service_name.lower()
+    return port in (443, 8443) or "https" in svc or "ssl" in svc
+
+
+def collect_extra_http_urls(
+    services: list[tuple[str, int, str]],
+    service_details: dict[tuple[str, int, str], str] | None = None,
+) -> list[str]:
+    """Return deduplicated http(s)://<host>:<port> URLs for non-standard HTTP/HTTPS ports."""
+    details = service_details or {}
+    urls: list[str] = []
+    seen: set[str] = set()
+    for host, port, proto in services:
+        if proto != "tcp" or port in (80, 443):
+            continue
+        svc = details.get((host, port, proto), "")
+        if port in EXTRA_HTTP_PORTS or "http" in svc.lower():
+            scheme = "https" if _is_https_service(port, svc) else "http"
+            url = f"{scheme}://{host}:{port}"
+            if url not in seen:
+                seen.add(url)
+                urls.append(url)
+    return urls
+
+
+def write_extra_http_urls(
+    domain: str,
+    results_dir: Path,
+    services: list[tuple[str, int, str]],
+    service_details: dict[tuple[str, int, str], str] | None = None,
+) -> Path:
+    """Write <results_dir>/<domain>-extra-http-urls.txt."""
+    results_dir.mkdir(parents=True, exist_ok=True)
+    out_path = results_dir / f"{domain}-extra-http-urls.txt"
+    urls = collect_extra_http_urls(services, service_details)
+    content = "\n".join(urls) + ("\n" if urls else "")
+    out_path.write_text(content, encoding="utf-8")
+    return out_path
+
+
+def build_manual_commands(
+    services: list[tuple[str, int, str]],
+    service_details: dict[tuple[str, int, str], str] | None = None,
+) -> list[str]:
+    """Generate ready-to-copy follow-up verification commands for discovered services."""
+    details = service_details or {}
+    commands: list[str] = []
+    seen: set[str] = set()
+
+    def _add(cmd: str) -> None:
+        if cmd not in seen:
+            seen.add(cmd)
+            commands.append(cmd)
+
+    for host, port, proto in services:
+        svc = details.get((host, port, proto), "")
+        if proto == "tcp" and port == 21:
+            _add(f"ftp {host} {port}")
+            _add(f"nmap -sV -p {port} --script=ftp-anon,ftp-syst {host}")
+        elif proto == "tcp" and port == 22:
+            _add(f"ssh -v -p {port} {host}")
+            _add(f"nmap -p {port} --script=ssh2-enum-algos,ssh-hostkey {host}")
+        elif proto == "tcp" and port in (25, 587):
+            _add(f"nc -nv {host} {port}")
+            _add(f"nmap -p {port} --script=smtp-commands,smtp-open-relay {host}")
+        elif proto == "tcp" and port in (139, 445):
+            _add(f"smbclient -N -L //{host}")
+        elif proto == "udp" and port == 161:
+            _add(f"snmpwalk -v2c -c public {host}:{port}")
+        elif proto == "tcp" and port in (389, 636):
+            scheme = "ldaps" if port == 636 else "ldap"
+            _add(f"ldapsearch -H {scheme}://{host}:{port} -x -s base namingcontexts")
+        elif port == 2049:
+            _add(f"showmount -e {host}")
+        elif proto == "tcp" and port == 3306:
+            _add(f"mysql -h {host} -P {port} -u root")
+        elif proto == "tcp" and port == 5432:
+            _add(f"psql -h {host} -p {port} -U postgres")
+        elif proto == "tcp" and port == 6379:
+            _add(f"redis-cli -h {host} -p {port} ping")
+        elif proto == "tcp" and port == 9200:
+            _add(f"curl -sk http://{host}:{port}/_cat/indices?v")
+        elif proto == "tcp" and port == 27017:
+            _add(f"mongosh --host {host} --port {port}")
+
+        if proto == "tcp" and (port in (80, 443) or port in EXTRA_HTTP_PORTS or "http" in svc.lower()):
+            scheme = "https" if _is_https_service(port, svc) else "http"
+            _add(f"curl -skI {scheme}://{host}:{port}/")
+
+    return commands
+
+
+def write_manual_commands(
+    domain: str,
+    results_dir: Path,
+    services: list[tuple[str, int, str]],
+    service_details: dict[tuple[str, int, str], str] | None = None,
+) -> Path:
+    """Write <results_dir>/<domain>-manual-commands.txt."""
+    results_dir.mkdir(parents=True, exist_ok=True)
+    out_path = results_dir / f"{domain}-manual-commands.txt"
+    cmds = build_manual_commands(services, service_details)
+    lines = [
+        f"# Manual Follow-Up Commands for {domain}",
+        f"# Generated: {datetime.now(timezone.utc).isoformat()}",
+        "",
+    ]
+    if cmds:
+        lines.extend(cmds)
+    else:
+        lines.append("# No matching open services discovered.")
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_path
+
+
 def probe_smb(host: str, port: int) -> list[dict[str, str]]:
     """Run smbclient -N -L //<host> if smbclient is installed."""
     if not shutil.which("smbclient"):
@@ -408,11 +750,16 @@ def main(argv: list[str] | None = None) -> int:
 
     results_dir = Path(args.results_dir)
     services = parse_open_services(results_dir, args.domain)
+    service_details = parse_open_service_details(results_dir, args.domain)
 
     findings: list[dict[str, str]] = []
     seen_smb_hosts: set[str] = set()
     for host, port, proto in services:
-        if proto == "tcp" and port in (25, 587):
+        if proto == "tcp" and port == 21:
+            findings.extend(probe_ftp(host, port))
+        elif proto == "tcp" and port == 22:
+            findings.extend(probe_ssh(host, port))
+        elif proto == "tcp" and port in (25, 587):
             findings.extend(probe_smtp(host, port))
         elif proto == "udp" and port == 161:
             findings.extend(probe_snmp(host, port))
@@ -422,8 +769,18 @@ def main(argv: list[str] | None = None) -> int:
                 findings.extend(probe_smb(host, port))
         elif proto == "tcp" and port in (389, 636):
             findings.extend(probe_ldap(host, port))
+        elif proto == "tcp" and port == 2375:
+            findings.extend(probe_docker_api(host, port))
+        elif proto == "tcp" and port == 6379:
+            findings.extend(probe_redis(host, port))
+        elif proto == "tcp" and port == 9200:
+            findings.extend(probe_elasticsearch(host, port))
+        elif proto == "tcp" and port == 11211:
+            findings.extend(probe_memcached(host, port))
 
     write_outputs(args.domain, results_dir, findings)
+    write_manual_commands(args.domain, results_dir, services, service_details)
+    write_extra_http_urls(args.domain, results_dir, services, service_details)
     return 0
 
 

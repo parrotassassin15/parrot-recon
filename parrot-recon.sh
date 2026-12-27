@@ -103,6 +103,7 @@ declare -a http_headers=()
 proxy_url=""
 resume_mode=0
 diff_file=""
+step_timeout=${STEP_TIMEOUT:-}
 
 scan_start_time=$(date +%s)
 scan_start_date=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
@@ -146,7 +147,16 @@ require_tool() {
 run_step() {
     local label=$1; shift
     local rc=0
-    "$@" || rc=$?
+    if [[ "${step_timeout:-}" =~ ^[1-9][0-9]*$ ]] && have timeout && ! declare -F "$1" >/dev/null 2>&1; then
+        timeout "$step_timeout" "$@" || rc=$?
+        if [ "$rc" -eq 124 ]; then
+            err "${label} timed out after ${step_timeout}s"
+            failed_steps+=("$label (timeout ${step_timeout}s)")
+            return 1
+        fi
+    else
+        "$@" || rc=$?
+    fi
     if [ "$rc" -eq 0 ]; then
         return 0
     fi
@@ -226,6 +236,29 @@ run_sslyze() {
     return 1
 }
 
+# Validate IPv4 address (each octet 0-255)
+is_ipv4() {
+    local ip=$1
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    local IFS=.
+    local -a octets=($ip)
+    local o
+    for o in "${octets[@]}"; do
+        (( 10#$o >= 0 && 10#$o <= 255 )) || return 1
+    done
+    return 0
+}
+
+# Validate IPv4 CIDR notation (a.b.c.d/0-32)
+is_cidr() {
+    local cidr=$1
+    [[ "$cidr" == */* ]] || return 1
+    local ip=${cidr%/*}
+    local prefix=${cidr#*/}
+    is_ipv4 "$ip" || return 1
+    [[ "$prefix" =~ ^[0-9]{1,2}$ ]] && (( 10#$prefix >= 0 && 10#$prefix <= 32 ))
+}
+
 # Escape HTML special characters for safe interpolation into HTML reports
 html_escape() {
     local s=$1
@@ -249,8 +282,8 @@ usage() {
     echo "  ${red}ALL${reset}   - Performs API, WEB, and CLOUD enumeration"
     format_newline
     echo "Options:"
-    echo "  -d <domain>      Target domain (required unless -l is provided)"
-    echo "  -l <file>        File containing target domains (one per line)"
+    echo "  -d <target>      Target domain, IPv4 address, or IPv4 CIDR (required unless -l is provided)"
+    echo "  -l <file>        File containing target domains, IPv4 addresses, or CIDRs (one per line)"
     echo "  -t <type>        Scan type: API | WEB | CLOUD | ALL (required, case insensitive)"
     echo "  -w <wordlist>    Wordlist for content discovery (optional, WEB/ALL)"
     echo "  -c <collection>  API collection file: .json (Postman) or .yaml/.yml (OpenAPI) - required for API"
@@ -265,6 +298,7 @@ usage() {
     echo "  -x <proxy_url>   HTTP/SOCKS5 proxy URL (passed to httpx/katana/nuclei/ffuf)"
     echo "  -R, -rl <n>      Global rate limit (requests/sec for naabu/httpx/katana/nuclei/ffuf)"
     echo "  -T, --threads <n> Concurrency/threads for subzy/naabu/httpx/katana/nuclei/ffuf (default: 10)"
+    echo "  --step-timeout <sec> Per-step timeout in seconds for external commands"
     echo "  -D, --diff <f>   Baseline findings JSON to diff against in export_reports.py"
     echo "  --config <file>  Load configuration variables from <file> (default: parrot-recon.cfg)"
     echo "  --passive        Passive-only mode (skips active/intrusive probing)"
@@ -283,6 +317,7 @@ usage() {
     echo "  DISCORD_WEBHOOK_URL  Discord webhook URL for completion notifications"
     echo "  RECON_PORT           Default port for results web server (default: 8098)"
     echo "  RECON_THREADS        Default concurrency/threads (default: 10)"
+    echo "  STEP_TIMEOUT         Per-step timeout in seconds (same as --step-timeout)"
     echo "  RATE_LIMIT           Global rate limit (requests/sec)"
     echo "  PASSIVE_ONLY         Set to 1 to enable passive-only mode (--passive)"
     echo "  INTERACTSH_SERVER    Custom Interactsh server URL for Nuclei (-is)"
@@ -490,7 +525,8 @@ web_scan() {
     format_newline
     step "Starting Website Enumeration"
 
-    local target=$scheme://$domain
+    local target=""
+    [ -n "$scheme" ] && [ "$is_cidr_target" -eq 0 ] && target="$scheme://$domain"
 
     declare -a pd_http_args=()
     declare -a ffuf_http_args=()
@@ -509,20 +545,26 @@ web_scan() {
     fi
 
     local dork_pid="" dork_rc_file="$tmp_dir/dork.rc" dork_log="$tmp_dir/dork.log"
-    if require_tool lynx "URL DORK scan"; then
-        if ! should_skip_resume "URL DORK scan" "$results_dir/$domain-dork.txt"; then
+    if [ "$is_ip_target" -eq 1 ]; then
+        info "Skipping URL DORK scan (IP/CIDR target)"
+        skipped_steps+=("URL DORK scan (IP/CIDR target)")
+    elif require_tool lynx "URL DORK scan"; then
+        if ! should_skip_resume "URL DORK scan" "$results_dir/$target_slug-dork.txt"; then
             step "Starting URL DORK Scan (background)"
             (
-                bash "$tools_dir/dork.sh" "$domain" "$results_dir/$domain-dork.txt" >"$dork_log" 2>&1
+                bash "$tools_dir/dork.sh" "$domain" "$results_dir/$target_slug-dork.txt" >"$dork_log" 2>&1
                 echo $? > "$dork_rc_file"
             ) &
             dork_pid=$!
         fi
     fi
 
-    local sub_file=$results_dir/subdomains-$domain.txt
+    local sub_file=$results_dir/subdomains-$target_slug.txt
     local sub_pid="" sub_rc_file="$tmp_dir/subenum.rc" sub_log="$tmp_dir/subenum.log"
-    if require_tool curl "Subdomain enumeration"; then
+    if [ "$is_ip_target" -eq 1 ]; then
+        info "Skipping Subdomain enumeration (IP/CIDR target)"
+        skipped_steps+=("Subdomain enumeration (IP/CIDR target)")
+    elif require_tool curl "Subdomain enumeration"; then
         if ! should_skip_resume "Subdomain enumeration" "$sub_file"; then
             step "Starting Subdomain Enumeration (background)"
             (
@@ -535,30 +577,30 @@ web_scan() {
 
     local naabu_ports=""
     if require_tool naabu "Fast port sweep (naabu)"; then
-        if ! should_skip_resume "naabu port sweep" "$results_dir/$domain-naabu.txt"; then
+        if ! should_skip_resume "naabu port sweep" "$results_dir/$target_slug-naabu.txt"; then
             step "Starting Fast Port Sweep (naabu)"
-            local -a naabu_args=(-host "$domain" -top-ports 1000 -c "$threads" -silent -o "$results_dir/$domain-naabu.txt")
+            local -a naabu_args=(-host "$domain" -top-ports 1000 -c "$threads" -silent -o "$results_dir/$target_slug-naabu.txt")
             [ "$(id -u)" -ne 0 ] && naabu_args+=(-scan-type c)
             [ -n "$rate_limit" ] && naabu_args+=(-rate "$rate_limit")
             run_step "naabu" naabu "${naabu_args[@]}" \
-                && saved "Naabu Port Sweep Saved To: $results_dir/$domain-naabu.txt" "$results_dir/$domain-naabu.txt"
+                && saved "Naabu Port Sweep Saved To: $results_dir/$target_slug-naabu.txt" "$results_dir/$target_slug-naabu.txt"
         fi
-        if [ -s "$results_dir/$domain-naabu.txt" ]; then
-            naabu_ports=$(awk -F: '/:[0-9]+$/ {print $NF}' "$results_dir/$domain-naabu.txt" | sort -nu | paste -sd, -)
+        if [ -s "$results_dir/$target_slug-naabu.txt" ]; then
+            naabu_ports=$(awk -F: '/:[0-9]+$/ {print $NF}' "$results_dir/$target_slug-naabu.txt" | sort -nu | paste -sd, -)
             [ -n "$naabu_ports" ] && info "Naabu discovered open port(s): $naabu_ports"
         fi
     fi
 
     if require_tool nmap "Nmap TCP scan"; then
-        if ! should_skip_resume "Nmap TCP scan" "$results_dir/$domain-tcp-scan.nmap"; then
+        if ! should_skip_resume "Nmap TCP scan" "$results_dir/$target_slug-tcp-scan.nmap"; then
             step "Starting Nmap TCP Scan"
             local -a nmap_port_args=()
             [ -n "$naabu_ports" ] && nmap_port_args=(-p "$naabu_ports")
             local -a nmap_scan_args=(-sV -sC)
             [ "$(id -u)" -ne 0 ] && nmap_scan_args=(-sT -sV -sC)
             run_step "Nmap TCP scan" \
-                nmap "${nmap_scan_args[@]}" "${nmap_port_args[@]}" "$domain" -oA "$results_dir/$domain-tcp-scan" --open \
-                && ok "Nmap TCP Scan Saved To: $results_dir/$domain-tcp-scan.*"
+                nmap "${nmap_scan_args[@]}" "${nmap_port_args[@]}" "$domain" -oA "$results_dir/$target_slug-tcp-scan" --open \
+                && ok "Nmap TCP Scan Saved To: $results_dir/$target_slug-tcp-scan.*"
         fi
     fi
 
@@ -567,20 +609,20 @@ web_scan() {
             warn "Skipping Nmap UDP scan (-u): raw UDP sockets require root privileges"
             skipped_steps+=("Nmap UDP scan (requires root)")
         elif require_tool nmap "Nmap UDP scan"; then
-            if ! should_skip_resume "Nmap UDP scan" "$results_dir/$domain-udp-scan.nmap"; then
+            if ! should_skip_resume "Nmap UDP scan" "$results_dir/$target_slug-udp-scan.nmap"; then
                 step "Starting Nmap UDP Scan (Top 100 Ports)"
                 run_step "Nmap UDP scan" \
-                    nmap -sV -sU --top-ports 100 "$domain" -oA "$results_dir/$domain-udp-scan" --open \
-                    && ok "Nmap UDP Scan Saved To: $results_dir/$domain-udp-scan.*"
+                    nmap -sV -sU --top-ports 100 "$domain" -oA "$results_dir/$target_slug-udp-scan" --open \
+                    && ok "Nmap UDP Scan Saved To: $results_dir/$target_slug-udp-scan.*"
             fi
         fi
     fi
 
-    if require_tool wafw00f "IDS/IPS detection"; then
-        if ! should_skip_resume "IDS/IPS detection" "$results_dir/wafw00f-$domain.txt"; then
+    if [ -n "$target" ] && require_tool wafw00f "IDS/IPS detection"; then
+        if ! should_skip_resume "IDS/IPS detection" "$results_dir/wafw00f-$target_slug.txt"; then
             step "Starting IDS/IPS Detection"
-            run_step "wafw00f" wafw00f "$target" -o "$results_dir/wafw00f-$domain.txt" \
-                && saved "IDS/IPS Results Saved To: $results_dir/wafw00f-$domain.txt" "$results_dir/wafw00f-$domain.txt"
+            run_step "wafw00f" wafw00f "$target" -o "$results_dir/wafw00f-$target_slug.txt" \
+                && saved "IDS/IPS Results Saved To: $results_dir/wafw00f-$target_slug.txt" "$results_dir/wafw00f-$target_slug.txt"
         fi
     fi
 
@@ -589,7 +631,7 @@ web_scan() {
         local dork_rc=1
         [ -s "$dork_rc_file" ] && dork_rc=$(cat "$dork_rc_file")
         if [ "$dork_rc" -eq 0 ]; then
-            saved "URL DORK Scan Saved To: $results_dir/$domain-dork.txt" "$results_dir/$domain-dork.txt"
+            saved "URL DORK Scan Saved To: $results_dir/$target_slug-dork.txt" "$results_dir/$target_slug-dork.txt"
         else
             [ -s "$dork_log" ] && cat "$dork_log"
             err "URL dork scan failed (exit $dork_rc)"
@@ -613,18 +655,36 @@ web_scan() {
     filter_excluded_hosts "$sub_file"
 
     # If subdomains were found and subzy is installed, run subdomain takeover detection
-    if [ -s "$sub_file" ] && have subzy; then
-        if ! should_skip_resume "Subdomain takeover (subzy)" "$results_dir/takeover-$domain.txt"; then
+    if [ "$is_ip_target" -eq 1 ]; then
+        info "Skipping Subdomain takeover (subzy) (IP/CIDR target)"
+        skipped_steps+=("Subdomain takeover (subzy) (IP/CIDR target)")
+    elif [ -s "$sub_file" ] && have subzy; then
+        if ! should_skip_resume "Subdomain takeover (subzy)" "$results_dir/takeover-$target_slug.txt"; then
             step "Starting Subdomain Takeover Enumeration (subzy)"
             run_step "Subdomain takeover" \
-                subzy run --targets "$sub_file" --hide_fails --verify_ssl --concurrency "$threads" > "$results_dir/takeover-$domain.txt" 2>&1 \
-                && saved "Subdomain Takeover Results Saved To: $results_dir/takeover-$domain.txt" "$results_dir/takeover-$domain.txt"
+                subzy run --targets "$sub_file" --hide_fails --verify_ssl --concurrency "$threads" > "$results_dir/takeover-$target_slug.txt" 2>&1 \
+                && saved "Subdomain Takeover Results Saved To: $results_dir/takeover-$target_slug.txt" "$results_dir/takeover-$target_slug.txt"
         fi
     fi
 
-    local dnsx_file=$results_dir/$domain-dnsx.txt
-    local resolved_hosts_file=$results_dir/$domain-resolved-hosts.txt
-    if [ -s "$sub_file" ] && require_tool dnsx "DNS resolution (dnsx)"; then
+    local dnsx_file=$results_dir/$target_slug-dnsx.txt
+    local resolved_hosts_file=$results_dir/$target_slug-resolved-hosts.txt
+    if [ "$is_cidr_target" -eq 1 ]; then
+        if ! should_skip_resume "CIDR host expansion" "$resolved_hosts_file"; then
+            step "Expanding CIDR Range ($domain)"
+            if have mapcidr; then
+                run_step "mapcidr" bash -c 'printf "%s\n" "$1" | mapcidr -silent > "$2"' _ "$domain" "$resolved_hosts_file" || true
+            elif [ -x "$python_bin" ] || have python3; then
+                run_step "CIDR expansion" "$python_bin" -c 'import ipaddress, sys; net = ipaddress.ip_network(sys.argv[1], strict=False); hosts = list(net.hosts()) or [net.network_address]; print("\n".join(str(h) for h in hosts))' "$domain" > "$resolved_hosts_file" || true
+            fi
+            filter_excluded_hosts "$resolved_hosts_file"
+            saved "Resolved Hosts Saved To: $resolved_hosts_file" "$resolved_hosts_file" || true
+        fi
+    elif [ "$is_ip_target" -eq 1 ]; then
+        printf '%s\n' "$domain" > "$resolved_hosts_file"
+        filter_excluded_hosts "$resolved_hosts_file"
+        saved "Resolved Hosts Saved To: $resolved_hosts_file" "$resolved_hosts_file" || true
+    elif [ -s "$sub_file" ] && require_tool dnsx "DNS resolution (dnsx)"; then
         if ! should_skip_resume "DNS resolution (dnsx)" "$dnsx_file"; then
             step "Starting DNS Resolution (dnsx)"
             run_step "dnsx" dnsx -l "$sub_file" -silent -a -aaaa -cname -resp -o "$dnsx_file" \
@@ -637,15 +697,15 @@ web_scan() {
         fi
     fi
 
-    local httpx_file=$results_dir/$domain-httpx.txt
-    local live_urls_file=$results_dir/$domain-live-urls.txt
+    local httpx_file=$results_dir/$target_slug-httpx.txt
+    local live_urls_file=$results_dir/$target_slug-live-urls.txt
     if require_tool httpx "Live HTTP probing (httpx)"; then
         if ! should_skip_resume "Live HTTP probing (httpx)" "$httpx_file"; then
             step "Starting Live HTTP Probing (httpx)"
             if [ -s "$resolved_hosts_file" ]; then
                 run_step "httpx" httpx -l "$resolved_hosts_file" -t "$threads" -silent -sc -title -td "${pd_http_args[@]}" -o "$httpx_file" \
                     && saved "Live HTTP Probe Results Saved To: $httpx_file" "$httpx_file"
-            else
+            elif [ -n "$target" ]; then
                 run_step "httpx" httpx -u "$target" -t "$threads" -silent -sc -title -td "${pd_http_args[@]}" -o "$httpx_file" \
                     && saved "Live HTTP Probe Results Saved To: $httpx_file" "$httpx_file"
             fi
@@ -657,23 +717,23 @@ web_scan() {
         fi
     fi
 
-    local katana_file=$results_dir/$domain-katana.txt
-    local gau_file=$results_dir/$domain-gau.txt
-    local crawl_urls_file=$results_dir/$domain-crawl-urls.txt
+    local katana_file=$results_dir/$target_slug-katana.txt
+    local gau_file=$results_dir/$target_slug-gau.txt
+    local crawl_urls_file=$results_dir/$target_slug-crawl-urls.txt
     if require_tool katana "JS & endpoint crawling (katana)"; then
         if ! should_skip_resume "JS & endpoint crawling (katana)" "$katana_file"; then
             step "Starting JS & Endpoint Crawling (katana)"
             if [ -s "$live_urls_file" ]; then
                 run_step "katana" katana -list "$live_urls_file" -c "$threads" -d 2 -jc -silent "${pd_http_args[@]}" -o "$katana_file" \
                     && saved "Katana Crawl Results Saved To: $katana_file" "$katana_file"
-            else
+            elif [ -n "$target" ]; then
                 run_step "katana" katana -u "$target" -c "$threads" -d 2 -jc -silent "${pd_http_args[@]}" -o "$katana_file" \
                     && saved "Katana Crawl Results Saved To: $katana_file" "$katana_file"
             fi
         fi
     fi
 
-    if require_tool gau "Archive URL fetching (gau)"; then
+    if [ "$is_ip_target" -eq 0 ] && require_tool gau "Archive URL fetching (gau)"; then
         if ! should_skip_resume "Archive URL fetching (gau)" "$gau_file"; then
             step "Fetching Archive URLs (gau)"
             run_step "gau" bash -c 'gau "$1" > "$2"' _ "$domain" "$gau_file" \
@@ -693,8 +753,8 @@ web_scan() {
     fi
 
     if [ -f "$tools_dir/hacktricks_checks.py" ] && { [ -x "$python_bin" ] || require_tool python3 "HackTricks checks"; }; then
-        if ! should_skip_resume "HackTricks checks" "$results_dir/$domain-hacktricks.txt"; then
-            local -a ht_args=(--domain "$domain" --results-dir "$results_dir" --threads "$threads")
+        if ! should_skip_resume "HackTricks checks" "$results_dir/$target_slug-hacktricks.txt"; then
+            local -a ht_args=(--domain "$target_slug" --results-dir "$results_dir" --threads "$threads")
             for hdr in "${http_headers[@]}"; do
                 ht_args+=(-H "$hdr")
             done
@@ -702,40 +762,40 @@ web_scan() {
             [ "$passive_mode" -eq 1 ] && ht_args+=(--passive)
             step "Running HackTricks Checks"
             run_step "HackTricks checks" "$python_bin" "$tools_dir/hacktricks_checks.py" "${ht_args[@]}" \
-                && saved "HackTricks Checks Saved To: $results_dir/$domain-hacktricks.txt" "$results_dir/$domain-hacktricks.txt"
+                && saved "HackTricks Checks Saved To: $results_dir/$target_slug-hacktricks.txt" "$results_dir/$target_slug-hacktricks.txt"
         fi
     fi
 
     if [ "$passive_mode" -eq 1 ]; then
         info "Skipping Go SQL error probe (--passive)"
         skipped_steps+=("SQL error probe (passive mode)")
-    elif require_tool go "Go SQL error probe"; then
-        if ! should_skip_resume "SQL error probe" "$results_dir/$domain-sqlerror-probe.txt"; then
-            local sqli_params_file=$results_dir/$domain-params-sqli.txt
+    elif [ -n "$target" ] && require_tool go "Go SQL error probe"; then
+        if ! should_skip_resume "SQL error probe" "$results_dir/$target_slug-sqlerror-probe.txt"; then
+            local sqli_params_file=$results_dir/$target_slug-params-sqli.txt
             run_step "SQL error probe" sql_probe "$target" "$sqli_params_file" \
-                && saved "SQL Error Probe Saved To: $results_dir/$domain-sqlerror-probe.txt" "$results_dir/$domain-sqlerror-probe.txt"
+                && saved "SQL Error Probe Saved To: $results_dir/$target_slug-sqlerror-probe.txt" "$results_dir/$target_slug-sqlerror-probe.txt"
         fi
     fi
 
-    if require_tool cmsmap "CMS enumeration"; then
-        if ! should_skip_resume "CMS enumeration" "$results_dir/cmsenum-$domain.txt"; then
+    if [ -n "$target" ] && require_tool cmsmap "CMS enumeration"; then
+        if ! should_skip_resume "CMS enumeration" "$results_dir/cmsenum-$target_slug.txt"; then
             step "Starting CMS Enumeration"
-            rm -f "$results_dir/cmsenum-$domain.txt"
+            rm -f "$results_dir/cmsenum-$target_slug.txt"
             cmsmap_args=(-s)
             [ "${CMSMAP_FULL:-0}" = "1" ] && cmsmap_args=(-F -s)
-            run_step "cmsmap" cmsmap "${cmsmap_args[@]}" "$target" -o "$results_dir/cmsenum-$domain.txt" \
-                && saved "CMS Enumeration Saved To: $results_dir/cmsenum-$domain.txt" "$results_dir/cmsenum-$domain.txt"
+            run_step "cmsmap" cmsmap "${cmsmap_args[@]}" "$target" -o "$results_dir/cmsenum-$target_slug.txt" \
+                && saved "CMS Enumeration Saved To: $results_dir/cmsenum-$target_slug.txt" "$results_dir/cmsenum-$target_slug.txt"
         fi
     fi
 
     # Independent post-httpx HTTP/TLS scanners run concurrently
     local nikto_pid="" nikto_rc_file="$tmp_dir/nikto.rc" nikto_log="$tmp_dir/nikto.log"
-    if require_tool nikto "Nikto scan"; then
-        if ! should_skip_resume "Nikto scan" "$results_dir/nikto-$domain.txt"; then
+    if [ -n "$target" ] && require_tool nikto "Nikto scan"; then
+        if ! should_skip_resume "Nikto scan" "$results_dir/nikto-$target_slug.txt"; then
             step "Starting Nikto Scan (background)"
-            rm -f "$results_dir/nikto-$domain.txt"
+            rm -f "$results_dir/nikto-$target_slug.txt"
             (
-                nikto -h "$domain" -Format txt -o "$results_dir/nikto-$domain" >"$nikto_log" 2>&1
+                nikto -h "$domain" -Format txt -o "$results_dir/nikto-$target_slug" >"$nikto_log" 2>&1
                 echo $? > "$nikto_rc_file"
             ) &
             nikto_pid=$!
@@ -744,25 +804,25 @@ web_scan() {
 
     local sslyze_pid="" sslyze_rc_file="$tmp_dir/sslyze.rc" sslyze_log="$tmp_dir/sslyze.log"
     local do_sslyze_regular=0 do_sslyze_heartbleed=0 do_sslyze_robot=0
-    if require_tool sslyze "SSL scans"; then
-        should_skip_resume "sslyze full scan" "$results_dir/$domain-sslyze-regular.txt" || do_sslyze_regular=1
-        should_skip_resume "sslyze heartbleed" "$results_dir/$domain-sslyze-heartbleed.txt" || do_sslyze_heartbleed=1
-        should_skip_resume "sslyze robot" "$results_dir/$domain-sslyze-robot.txt" || do_sslyze_robot=1
+    if [ "$is_cidr_target" -eq 0 ] && require_tool sslyze "SSL scans"; then
+        should_skip_resume "sslyze full scan" "$results_dir/$target_slug-sslyze-regular.txt" || do_sslyze_regular=1
+        should_skip_resume "sslyze heartbleed" "$results_dir/$target_slug-sslyze-heartbleed.txt" || do_sslyze_heartbleed=1
+        should_skip_resume "sslyze robot" "$results_dir/$target_slug-sslyze-robot.txt" || do_sslyze_robot=1
         if [ "$do_sslyze_regular" -eq 1 ] || [ "$do_sslyze_heartbleed" -eq 1 ] || [ "$do_sslyze_robot" -eq 1 ]; then
             step "Starting SSL Scans (background)"
             (
                 local s_rc=0
                 if [ "$do_sslyze_regular" -eq 1 ]; then
-                    sslyze "$domain" > "$results_dir/$domain-sslyze-regular.txt" 2>&1 || true
-                    grep -q 'SCAN RESULTS' "$results_dir/$domain-sslyze-regular.txt" || s_rc=1
+                    sslyze "$domain" > "$results_dir/$target_slug-sslyze-regular.txt" 2>&1 || true
+                    grep -q 'SCAN RESULTS' "$results_dir/$target_slug-sslyze-regular.txt" || s_rc=1
                 fi
                 if [ "$do_sslyze_heartbleed" -eq 1 ]; then
-                    sslyze --heartbleed "$domain" > "$results_dir/$domain-sslyze-heartbleed.txt" 2>&1 || true
-                    grep -q 'SCAN RESULTS' "$results_dir/$domain-sslyze-heartbleed.txt" || s_rc=1
+                    sslyze --heartbleed "$domain" > "$results_dir/$target_slug-sslyze-heartbleed.txt" 2>&1 || true
+                    grep -q 'SCAN RESULTS' "$results_dir/$target_slug-sslyze-heartbleed.txt" || s_rc=1
                 fi
                 if [ "$do_sslyze_robot" -eq 1 ]; then
-                    sslyze --robot "$domain" > "$results_dir/$domain-sslyze-robot.txt" 2>&1 || true
-                    grep -q 'SCAN RESULTS' "$results_dir/$domain-sslyze-robot.txt" || s_rc=1
+                    sslyze --robot "$domain" > "$results_dir/$target_slug-sslyze-robot.txt" 2>&1 || true
+                    grep -q 'SCAN RESULTS' "$results_dir/$target_slug-sslyze-robot.txt" || s_rc=1
                 fi
                 echo "$s_rc" > "$sslyze_rc_file"
             ) >"$sslyze_log" 2>&1 &
@@ -772,10 +832,15 @@ web_scan() {
 
     local nuclei_pid="" nuclei_rc_file="$tmp_dir/nuclei.rc" nuclei_log="$tmp_dir/nuclei.log"
     if require_tool nuclei "Nuclei scans"; then
-        if ! should_skip_resume "Nuclei scans" "$results_dir/nuclei-$domain.txt"; then
+        if { [ -n "$target" ] || [ -s "$live_urls_file" ]; } && ! should_skip_resume "Nuclei scans" "$results_dir/nuclei-$target_slug.txt"; then
             step "Starting Nuclei Scans (background)"
             (
-                local -a nuclei_args=(-u "$target" -c "$threads" "${pd_http_args[@]}" -o "$results_dir/nuclei-$domain.txt")
+                local -a nuclei_args=(-c "$threads" "${pd_http_args[@]}" -o "$results_dir/nuclei-$target_slug.txt")
+                if [ -s "$live_urls_file" ]; then
+                    nuclei_args+=(-l "$live_urls_file")
+                else
+                    nuclei_args+=(-u "$target")
+                fi
                 [ -n "${INTERACTSH_SERVER:-}" ] && nuclei_args+=(-is "$INTERACTSH_SERVER")
                 nuclei "${nuclei_args[@]}" >"$nuclei_log" 2>&1
                 echo $? > "$nuclei_rc_file"
@@ -787,22 +852,22 @@ web_scan() {
     local shcheck_cors_pid="" shcheck_cors_rc_file="$tmp_dir/shcheck-cors.rc" shcheck_cors_log="$tmp_dir/shcheck-cors.log"
     local shcheck_rc_file="$tmp_dir/shcheck.rc" cors_rc_file="$tmp_dir/cors.rc"
     local do_shcheck=0 do_cors=0
-    if [ -x "$python_bin" ] || require_tool python3 "Secure headers check"; then
-        should_skip_resume "Secure headers check" "$results_dir/$domain-shcheck.txt" || do_shcheck=1
-        should_skip_resume "CORS enumeration" "$results_dir/$domain-cors.csv" || do_cors=1
+    if [ -n "$target" ] && { [ -x "$python_bin" ] || require_tool python3 "Secure headers check"; }; then
+        should_skip_resume "Secure headers check" "$results_dir/$target_slug-shcheck.txt" || do_shcheck=1
+        should_skip_resume "CORS enumeration" "$results_dir/$target_slug-cors.csv" || do_cors=1
         if [ "$do_shcheck" -eq 1 ] || [ "$do_cors" -eq 1 ]; then
             step "Starting Secure Headers & CORS Checks (background)"
             (
                 local sc_rc=0 sub_rc=0
                 if [ "$do_shcheck" -eq 1 ]; then
                     sub_rc=0
-                    "$python_bin" "$tools_dir/shcheck.py" "$target" > "$results_dir/$domain-shcheck.txt" 2>&1 || sub_rc=$?
+                    "$python_bin" "$tools_dir/shcheck.py" "$target" > "$results_dir/$target_slug-shcheck.txt" 2>&1 || sub_rc=$?
                     echo "$sub_rc" > "$shcheck_rc_file"
                     [ "$sub_rc" -eq 0 ] || sc_rc=1
                 fi
                 if [ "$do_cors" -eq 1 ]; then
                     sub_rc=0
-                    "$python_bin" "$tools_dir/cors_scanner.py" -u "$target" -csv "$results_dir/$domain-cors.csv" || sub_rc=$?
+                    "$python_bin" "$tools_dir/cors_scanner.py" -u "$target" -csv "$results_dir/$target_slug-cors.csv" || sub_rc=$?
                     echo "$sub_rc" > "$cors_rc_file"
                     [ "$sub_rc" -eq 0 ] || sc_rc=1
                 fi
@@ -828,10 +893,10 @@ web_scan() {
 
     local headi_pid="" headi_rc_file="$tmp_dir/headi.rc" headi_log="$tmp_dir/headi.log"
     if [ -n "$headi_bin" ]; then
-        if ! should_skip_resume "HTTP header injection" "$results_dir/headi-$domain.txt"; then
+        if [ -n "$target" ] && ! should_skip_resume "HTTP header injection" "$results_dir/headi-$target_slug.txt"; then
             step "Starting HTTP HEADER INJECTION Enumeration (background)"
             (
-                "$headi_bin" -u "$target/" > "$results_dir/headi-$domain.txt" 2>&1
+                "$headi_bin" -u "$target/" > "$results_dir/headi-$target_slug.txt" 2>&1
                 echo $? > "$headi_rc_file"
             ) >"$headi_log" 2>&1 &
             headi_pid=$!
@@ -846,7 +911,7 @@ web_scan() {
         local nikto_rc=1
         [ -s "$nikto_rc_file" ] && nikto_rc=$(cat "$nikto_rc_file")
         if [ "$nikto_rc" -eq 0 ]; then
-            saved "Nikto Scan Saved To: $results_dir/nikto-$domain.txt" "$results_dir/nikto-$domain.txt"
+            saved "Nikto Scan Saved To: $results_dir/nikto-$target_slug.txt" "$results_dir/nikto-$target_slug.txt"
         else
             [ -s "$nikto_log" ] && cat "$nikto_log"
             err "Nikto failed (exit $nikto_rc)"
@@ -860,24 +925,24 @@ web_scan() {
         [ -s "$sslyze_rc_file" ] && sslyze_rc=$(cat "$sslyze_rc_file")
         [ "$sslyze_rc" -ne 0 ] && [ -s "$sslyze_log" ] && cat "$sslyze_log"
         if [ "$do_sslyze_regular" -eq 1 ]; then
-            if grep -q 'SCAN RESULTS' "$results_dir/$domain-sslyze-regular.txt" 2>/dev/null; then
-                saved "Regular SSL Scan Saved To: $results_dir/$domain-sslyze-regular.txt" "$results_dir/$domain-sslyze-regular.txt"
+            if grep -q 'SCAN RESULTS' "$results_dir/$target_slug-sslyze-regular.txt" 2>/dev/null; then
+                saved "Regular SSL Scan Saved To: $results_dir/$target_slug-sslyze-regular.txt" "$results_dir/$target_slug-sslyze-regular.txt"
             else
                 err "sslyze full scan failed (no scan results in report)"
                 failed_steps+=("sslyze full scan")
             fi
         fi
         if [ "$do_sslyze_heartbleed" -eq 1 ]; then
-            if grep -q 'SCAN RESULTS' "$results_dir/$domain-sslyze-heartbleed.txt" 2>/dev/null; then
-                saved "HeartBleed Scan Saved To: $results_dir/$domain-sslyze-heartbleed.txt" "$results_dir/$domain-sslyze-heartbleed.txt"
+            if grep -q 'SCAN RESULTS' "$results_dir/$target_slug-sslyze-heartbleed.txt" 2>/dev/null; then
+                saved "HeartBleed Scan Saved To: $results_dir/$target_slug-sslyze-heartbleed.txt" "$results_dir/$target_slug-sslyze-heartbleed.txt"
             else
                 err "sslyze heartbleed failed (no scan results in report)"
                 failed_steps+=("sslyze heartbleed")
             fi
         fi
         if [ "$do_sslyze_robot" -eq 1 ]; then
-            if grep -q 'SCAN RESULTS' "$results_dir/$domain-sslyze-robot.txt" 2>/dev/null; then
-                saved "Robot Scan Saved To: $results_dir/$domain-sslyze-robot.txt" "$results_dir/$domain-sslyze-robot.txt"
+            if grep -q 'SCAN RESULTS' "$results_dir/$target_slug-sslyze-robot.txt" 2>/dev/null; then
+                saved "Robot Scan Saved To: $results_dir/$target_slug-sslyze-robot.txt" "$results_dir/$target_slug-sslyze-robot.txt"
             else
                 err "sslyze robot failed (no scan results in report)"
                 failed_steps+=("sslyze robot")
@@ -890,7 +955,7 @@ web_scan() {
         local nuclei_rc=1
         [ -s "$nuclei_rc_file" ] && nuclei_rc=$(cat "$nuclei_rc_file")
         if [ "$nuclei_rc" -eq 0 ]; then
-            saved "Nuclei Scans Saved To: $results_dir/nuclei-$domain.txt" "$results_dir/nuclei-$domain.txt"
+            saved "Nuclei Scans Saved To: $results_dir/nuclei-$target_slug.txt" "$results_dir/nuclei-$target_slug.txt"
         else
             [ -s "$nuclei_log" ] && cat "$nuclei_log"
             err "nuclei failed (exit $nuclei_rc)"
@@ -907,7 +972,7 @@ web_scan() {
             local shcheck_rc=1
             [ -s "$shcheck_rc_file" ] && shcheck_rc=$(cat "$shcheck_rc_file")
             if [ "$shcheck_rc" -eq 0 ]; then
-                saved "Shcheck Results Saved To: $results_dir/$domain-shcheck.txt" "$results_dir/$domain-shcheck.txt"
+                saved "Shcheck Results Saved To: $results_dir/$target_slug-shcheck.txt" "$results_dir/$target_slug-shcheck.txt"
             else
                 err "shcheck failed (exit $shcheck_rc)"
                 failed_steps+=("shcheck")
@@ -917,7 +982,7 @@ web_scan() {
             local cors_rc=1
             [ -s "$cors_rc_file" ] && cors_rc=$(cat "$cors_rc_file")
             if [ "$cors_rc" -eq 0 ]; then
-                saved "CORS Enumeration Results Saved To: $results_dir/$domain-cors.csv" "$results_dir/$domain-cors.csv"
+                saved "CORS Enumeration Results Saved To: $results_dir/$target_slug-cors.csv" "$results_dir/$target_slug-cors.csv"
             else
                 err "cors_scanner failed (exit $cors_rc)"
                 failed_steps+=("cors_scanner")
@@ -930,7 +995,7 @@ web_scan() {
         local headi_rc=1
         [ -s "$headi_rc_file" ] && headi_rc=$(cat "$headi_rc_file")
         if [ "$headi_rc" -eq 0 ]; then
-            saved "HTTP HEADER INJECTION Results Saved To: $results_dir/headi-$domain.txt" "$results_dir/headi-$domain.txt"
+            saved "HTTP HEADER INJECTION Results Saved To: $results_dir/headi-$target_slug.txt" "$results_dir/headi-$target_slug.txt"
         else
             [ -s "$headi_log" ] && cat "$headi_log"
             err "headi failed (exit $headi_rc)"
@@ -938,24 +1003,24 @@ web_scan() {
         fi
     fi
 
-    if [ -n "$wordlist" ]; then
+    if [ -n "$wordlist" ] && [ -n "$target" ]; then
         if [ ! -f "$wordlist" ]; then
             err "Wordlist not found: $wordlist"
             failed_steps+=("Content discovery (wordlist not found)")
         elif have ffuf; then
-            if ! should_skip_resume "Content discovery (ffuf)" "$results_dir/$domain-content-discovery.json"; then
+            if ! should_skip_resume "Content discovery (ffuf)" "$results_dir/$target_slug-content-discovery.json"; then
                 step "Starting Content Discovery (ffuf)"
                 run_step "ffuf" ffuf -u "$target/FUZZ" -w "$wordlist" -t "$threads" "${ffuf_http_args[@]}" \
                     -mc 200,201,204,301,302,307,401,403 \
-                    -o "$results_dir/$domain-content-discovery.json" -of json \
-                    && saved "Content Discovery Saved To: $results_dir/$domain-content-discovery.json" "$results_dir/$domain-content-discovery.json"
+                    -o "$results_dir/$target_slug-content-discovery.json" -of json \
+                    && saved "Content Discovery Saved To: $results_dir/$target_slug-content-discovery.json" "$results_dir/$target_slug-content-discovery.json"
             fi
         elif have dirsearch; then
-            if ! should_skip_resume "Content discovery (dirsearch)" "$results_dir/$domain-content-discovery.txt"; then
+            if ! should_skip_resume "Content discovery (dirsearch)" "$results_dir/$target_slug-content-discovery.txt"; then
                 step "Starting Content Discovery (dirsearch)"
                 run_step "dirsearch" dirsearch -u "$target" -w "$wordlist" \
-                    -o "$results_dir/$domain-content-discovery.txt" \
-                    && saved "Content Discovery Saved To: $results_dir/$domain-content-discovery.txt" "$results_dir/$domain-content-discovery.txt"
+                    -o "$results_dir/$target_slug-content-discovery.txt" \
+                    && saved "Content Discovery Saved To: $results_dir/$target_slug-content-discovery.txt" "$results_dir/$target_slug-content-discovery.txt"
             fi
         else
             warn "Skipping content discovery: neither ffuf nor dirsearch is installed"
@@ -967,37 +1032,37 @@ web_scan() {
         if [ -x "$python_bin" ] || require_tool python3 "OWASP active suite"; then
             step "Starting OWASP Automated Attack Suite (-O/--owasp)"
             if [ -f "$tools_dir/Injectus.py" ]; then
-                if ! should_skip_resume "Injectus (Open Redirect/CRLF)" "$results_dir/$domain-injectus.txt"; then
+                if ! should_skip_resume "Injectus (Open Redirect/CRLF)" "$results_dir/$target_slug-injectus.txt"; then
                     if [ -s "$crawl_urls_file" ]; then
-                        run_step "Injectus" bash -c '"$1" "$2" -f "$3" -w "$4" > "$5" 2>&1' _ "$python_bin" "$tools_dir/Injectus.py" "$crawl_urls_file" "$threads" "$results_dir/$domain-injectus.txt" \
-                            && saved "Injectus Results Saved To: $results_dir/$domain-injectus.txt" "$results_dir/$domain-injectus.txt"
-                    else
-                        run_step "Injectus" bash -c '"$1" "$2" -u "$3" -w "$4" > "$5" 2>&1' _ "$python_bin" "$tools_dir/Injectus.py" "$target" "$threads" "$results_dir/$domain-injectus.txt" \
-                            && saved "Injectus Results Saved To: $results_dir/$domain-injectus.txt" "$results_dir/$domain-injectus.txt"
+                        run_step "Injectus" bash -c '"$1" "$2" -f "$3" -w "$4" > "$5" 2>&1' _ "$python_bin" "$tools_dir/Injectus.py" "$crawl_urls_file" "$threads" "$results_dir/$target_slug-injectus.txt" \
+                            && saved "Injectus Results Saved To: $results_dir/$target_slug-injectus.txt" "$results_dir/$target_slug-injectus.txt"
+                    elif [ -n "$target" ]; then
+                        run_step "Injectus" bash -c '"$1" "$2" -u "$3" -w "$4" > "$5" 2>&1' _ "$python_bin" "$tools_dir/Injectus.py" "$target" "$threads" "$results_dir/$target_slug-injectus.txt" \
+                            && saved "Injectus Results Saved To: $results_dir/$target_slug-injectus.txt" "$results_dir/$target_slug-injectus.txt"
                     fi
                 fi
             fi
 
-            if have xsrfprobe || [ -d "$tools_dir/XSRFProbe/xsrfprobe" ]; then
-                if ! should_skip_resume "XSRFProbe (CSRF)" "$results_dir/$domain-xsrfprobe.txt"; then
+            if [ -n "$target" ] && { have xsrfprobe || [ -d "$tools_dir/XSRFProbe/xsrfprobe" ]; }; then
+                if ! should_skip_resume "XSRFProbe (CSRF)" "$results_dir/$target_slug-xsrfprobe.txt"; then
                     if have xsrfprobe; then
-                        run_step "XSRFProbe" bash -c 'xsrfprobe -u "$1" -o "$2" > "$3" 2>&1' _ "$target" "$results_dir/$domain-xsrfprobe" "$results_dir/$domain-xsrfprobe.txt" \
-                            && saved "XSRFProbe Results Saved To: $results_dir/$domain-xsrfprobe.txt" "$results_dir/$domain-xsrfprobe.txt"
+                        run_step "XSRFProbe" bash -c 'xsrfprobe -u "$1" -o "$2" > "$3" 2>&1' _ "$target" "$results_dir/$target_slug-xsrfprobe" "$results_dir/$target_slug-xsrfprobe.txt" \
+                            && saved "XSRFProbe Results Saved To: $results_dir/$target_slug-xsrfprobe.txt" "$results_dir/$target_slug-xsrfprobe.txt"
                     else
-                        run_step "XSRFProbe" bash -c 'PYTHONPATH="$1" "$2" -m xsrfprobe -u "$3" -o "$4" > "$5" 2>&1' _ "$tools_dir/XSRFProbe" "$python_bin" "$target" "$results_dir/$domain-xsrfprobe" "$results_dir/$domain-xsrfprobe.txt" \
-                            && saved "XSRFProbe Results Saved To: $results_dir/$domain-xsrfprobe.txt" "$results_dir/$domain-xsrfprobe.txt"
+                        run_step "XSRFProbe" bash -c 'PYTHONPATH="$1" "$2" -m xsrfprobe -u "$3" -o "$4" > "$5" 2>&1' _ "$tools_dir/XSRFProbe" "$python_bin" "$target" "$results_dir/$target_slug-xsrfprobe" "$results_dir/$target_slug-xsrfprobe.txt" \
+                            && saved "XSRFProbe Results Saved To: $results_dir/$target_slug-xsrfprobe.txt" "$results_dir/$target_slug-xsrfprobe.txt"
                     fi
                 fi
             fi
 
-            if [ -f "$tools_dir/FDsploit/fdsploit.py" ]; then
-                if ! should_skip_resume "FDsploit (LFI/traversal)" "$results_dir/$domain-fdsploit.txt"; then
-                    run_step "FDsploit" bash -c '"$1" "$2" -u "$3" > "$4" 2>&1' _ "$python_bin" "$tools_dir/FDsploit/fdsploit.py" "$target" "$results_dir/$domain-fdsploit.txt" \
-                        && saved "FDsploit Results Saved To: $results_dir/$domain-fdsploit.txt" "$results_dir/$domain-fdsploit.txt"
+            if [ -n "$target" ] && [ -f "$tools_dir/FDsploit/fdsploit.py" ]; then
+                if ! should_skip_resume "FDsploit (LFI/traversal)" "$results_dir/$target_slug-fdsploit.txt"; then
+                    run_step "FDsploit" bash -c '"$1" "$2" -u "$3" > "$4" 2>&1' _ "$python_bin" "$tools_dir/FDsploit/fdsploit.py" "$target" "$results_dir/$target_slug-fdsploit.txt" \
+                        && saved "FDsploit Results Saved To: $results_dir/$target_slug-fdsploit.txt" "$results_dir/$target_slug-fdsploit.txt"
                 fi
             fi
 
-            if [ -f "$tools_dir/jwt_tool.py" ]; then
+            if [ -n "$target" ] && [ -f "$tools_dir/jwt_tool.py" ]; then
                 local jwt_tok="${RECON_JWT:-}"
                 if [ -z "$jwt_tok" ]; then
                     local h_item
@@ -1009,9 +1074,9 @@ web_scan() {
                     done
                 fi
                 if [ -n "$jwt_tok" ]; then
-                    if ! should_skip_resume "jwt_tool" "$results_dir/$domain-jwt.txt"; then
-                        run_step "jwt_tool" bash -c '"$1" "$2" "$3" -M at -t "$4" > "$5" 2>&1' _ "$python_bin" "$tools_dir/jwt_tool.py" "$jwt_tok" "$target" "$results_dir/$domain-jwt.txt" \
-                            && saved "JWT Tool Results Saved To: $results_dir/$domain-jwt.txt" "$results_dir/$domain-jwt.txt"
+                    if ! should_skip_resume "jwt_tool" "$results_dir/$target_slug-jwt.txt"; then
+                        run_step "jwt_tool" bash -c '"$1" "$2" "$3" -M at -t "$4" > "$5" 2>&1' _ "$python_bin" "$tools_dir/jwt_tool.py" "$jwt_tok" "$target" "$results_dir/$target_slug-jwt.txt" \
+                            && saved "JWT Tool Results Saved To: $results_dir/$target_slug-jwt.txt" "$results_dir/$target_slug-jwt.txt"
                     fi
                 else
                     info "Skipping jwt_tool: no JWT supplied (set RECON_JWT or -H 'Authorization: Bearer <jwt>')"
@@ -1021,15 +1086,18 @@ web_scan() {
         fi
     fi
 
-    if have asnmap; then
-        local asn_file=$results_dir/$domain-asn.txt
+    if [ "$is_ip_target" -eq 1 ]; then
+        info "Skipping ASN mapping (asnmap) (IP/CIDR target)"
+        skipped_steps+=("ASN mapping (asnmap) (IP/CIDR target)")
+    elif have asnmap; then
+        local asn_file=$results_dir/$target_slug-asn.txt
         if ! should_skip_resume "ASN mapping (asnmap)" "$asn_file"; then
             step "Running ASN Mapping (asnmap)"
             run_step "asnmap" asnmap -d "$domain" -silent -o "$asn_file" \
                 && saved "ASN Results Saved To: $asn_file" "$asn_file"
         fi
         if have mapcidr && [ -s "$asn_file" ]; then
-            local cidr_file=$results_dir/$domain-cidr.txt
+            local cidr_file=$results_dir/$target_slug-cidr.txt
             if ! should_skip_resume "CIDR expansion (mapcidr)" "$cidr_file"; then
                 step "Expanding CIDRs (mapcidr)"
                 run_step "mapcidr" bash -c 'mapcidr -silent < "$1" > "$2"' _ "$asn_file" "$cidr_file" \
@@ -1039,8 +1107,8 @@ web_scan() {
     fi
 
     if [ -f "$working_dir/tools/secrets_and_api.py" ] && { [ -x "$python_bin" ] || require_tool python3 "Secrets & API discovery"; }; then
-        if ! should_skip_resume "Secrets & API discovery" "$results_dir/$domain-secrets.json"; then
-            declare -a secrets_args=(--domain "$domain" --results-dir "$results_dir" --threads "$threads")
+        if ! should_skip_resume "Secrets & API discovery" "$results_dir/$target_slug-secrets.json"; then
+            declare -a secrets_args=(--domain "$target_slug" --results-dir "$results_dir" --threads "$threads")
             for hdr in "${http_headers[@]}"; do
                 secrets_args+=(-H "$hdr")
             done
@@ -1049,7 +1117,7 @@ web_scan() {
             fi
             step "Running Secrets & API Discovery"
             run_step "Secrets & API discovery" "$python_bin" "$working_dir/tools/secrets_and_api.py" "${secrets_args[@]}" \
-                && saved "Secrets & API Results Saved To: $results_dir/$domain-secrets.txt" "$results_dir/$domain-secrets.txt"
+                && saved "Secrets & API Results Saved To: $results_dir/$target_slug-secrets.txt" "$results_dir/$target_slug-secrets.txt"
         fi
     fi
 
@@ -1059,8 +1127,8 @@ web_scan() {
         skipped_steps+=("Network enumeration (passive mode)")
     else
         if [ -f "$working_dir/tools/advanced_web_checks.py" ] && { [ -x "$python_bin" ] || require_tool python3 "Advanced web checks"; }; then
-            if ! should_skip_resume "Advanced web checks" "$results_dir/$domain-advanced-web.json"; then
-                declare -a adv_web_args=(--domain "$domain" --results-dir "$results_dir" --threads "$threads")
+            if ! should_skip_resume "Advanced web checks" "$results_dir/$target_slug-advanced-web.json"; then
+                declare -a adv_web_args=(--domain "$target_slug" --results-dir "$results_dir" --threads "$threads")
                 for hdr in "${http_headers[@]}"; do
                     adv_web_args+=(-H "$hdr")
                 done
@@ -1069,29 +1137,45 @@ web_scan() {
                 fi
                 step "Running Advanced Web Checks"
                 run_step "Advanced web checks" "$python_bin" "$working_dir/tools/advanced_web_checks.py" "${adv_web_args[@]}" \
-                    && saved "Advanced Web Checks Results Saved To: $results_dir/$domain-advanced-web.txt" "$results_dir/$domain-advanced-web.txt"
+                    && saved "Advanced Web Checks Results Saved To: $results_dir/$target_slug-advanced-web.txt" "$results_dir/$target_slug-advanced-web.txt"
             fi
         fi
 
         if [ -f "$working_dir/tools/network_enum.py" ] && { [ -x "$python_bin" ] || require_tool python3 "Network enumeration"; }; then
-            if ! should_skip_resume "Network enumeration" "$results_dir/$domain-network-enum.json"; then
+            if ! should_skip_resume "Network enumeration" "$results_dir/$target_slug-net-services.json"; then
                 step "Running Network Enumeration"
-                run_step "Network enumeration" "$python_bin" "$working_dir/tools/network_enum.py" --domain "$domain" --results-dir "$results_dir" \
-                    && saved "Network Enumeration Results Saved To: $results_dir/$domain-network-enum.txt" "$results_dir/$domain-network-enum.txt"
+                run_step "Network enumeration" "$python_bin" "$working_dir/tools/network_enum.py" --domain "$target_slug" --results-dir "$results_dir" \
+                    && saved "Network Enumeration Results Saved To: $results_dir/$target_slug-net-services.txt" "$results_dir/$target_slug-net-services.txt"
+            fi
+        fi
+
+        local extra_http_urls_file=$results_dir/$target_slug-extra-http-urls.txt
+        if [ -s "$extra_http_urls_file" ] && have httpx; then
+            local extra_httpx_file=$results_dir/$target_slug-extra-httpx.txt
+            if ! should_skip_resume "Extra HTTP URL probing (httpx)" "$extra_httpx_file"; then
+                step "Probing Extra HTTP URLs from Port Discovery (httpx)"
+                run_step "httpx (extra URLs)" httpx -l "$extra_http_urls_file" -t "$threads" -silent -sc -title -td "${pd_http_args[@]}" -o "$extra_httpx_file" \
+                    && saved "Extra HTTP Probe Results Saved To: $extra_httpx_file" "$extra_httpx_file"
+            fi
+            if [ -s "$extra_httpx_file" ]; then
+                awk '{print $1}' "$extra_httpx_file" >> "$live_urls_file"
+                sort -u "$live_urls_file" -o "$live_urls_file"
+                filter_excluded_hosts "$live_urls_file"
+                saved "Live URLs Updated: $live_urls_file" "$live_urls_file" || true
             fi
         fi
     fi
 
     if [ -f "$working_dir/tools/cve_lookup.py" ] && { [ -x "$python_bin" ] || require_tool python3 "CVE version lookup"; }; then
-        if ! should_skip_resume "CVE version lookup" "$results_dir/$domain-cves.json"; then
+        if ! should_skip_resume "CVE version lookup" "$results_dir/$target_slug-cves.json"; then
             step "Running Passive CVE Version Lookup"
-            run_step "CVE version lookup" "$python_bin" "$working_dir/tools/cve_lookup.py" --domain "$domain" --results-dir "$results_dir" --threads "$threads" \
-                && saved "CVE Lookup Results Saved To: $results_dir/$domain-cves.txt" "$results_dir/$domain-cves.txt"
+            run_step "CVE version lookup" "$python_bin" "$working_dir/tools/cve_lookup.py" --domain "$target_slug" --results-dir "$results_dir" --threads "$threads" \
+                && saved "CVE Lookup Results Saved To: $results_dir/$target_slug-cves.txt" "$results_dir/$target_slug-cves.txt"
         fi
     fi
 
     if have gowitness && [ -s "$live_urls_file" ]; then
-        local screenshots_dir="$results_dir/screenshots-$domain"
+        local screenshots_dir="$results_dir/screenshots-$target_slug"
         if [ -n "$(ls -A "$screenshots_dir" 2>/dev/null)" ] && should_skip_resume "Visual screenshots (gowitness)" "$screenshots_dir"; then
             :
         else
@@ -1099,6 +1183,14 @@ web_scan() {
             step "Capturing Screenshots (gowitness)"
             run_step "gowitness" gowitness scan file -f "$live_urls_file" --screenshot-path "$screenshots_dir" --write-none \
                 && ok "Screenshots Saved To: $screenshots_dir"
+        fi
+    fi
+
+    if [ -f "$working_dir/tools/pattern_highlighter.py" ] && { [ -x "$python_bin" ] || require_tool python3 "Pattern highlighter"; }; then
+        if ! should_skip_resume "Pattern highlighter" "$results_dir/$target_slug-patterns.txt"; then
+            step "Running Pattern Highlighter"
+            run_step "Pattern highlighter" "$python_bin" "$working_dir/tools/pattern_highlighter.py" --domain "$target_slug" --results-dir "$results_dir" \
+                && saved "Pattern Highlighter Results Saved To: $results_dir/$target_slug-patterns.txt" "$results_dir/$target_slug-patterns.txt"
         fi
     fi
 
@@ -1110,40 +1202,44 @@ cloud_scan() {
     step "Starting Cloud Reconnaissance for $domain"
 
     local target_scheme="$scheme"
-    if [ -z "$target_scheme" ]; then
+    if [ -z "$target_scheme" ] && [ "$is_cidr_target" -eq 0 ]; then
         target_scheme=$(detect_scheme "$domain")
         [ -z "$target_scheme" ] && target_scheme="https"
     fi
-    local target="$target_scheme://$domain"
+    local target=""
+    [ -n "$target_scheme" ] && [ "$is_cidr_target" -eq 0 ] && target="$target_scheme://$domain"
 
     if [ -f "$tools_dir/cloud_recon.py" ] && { [ -x "$python_bin" ] || require_tool python3 "Cloud storage & DNS recon"; }; then
-        if ! should_skip_resume "Cloud storage & DNS recon" "$results_dir/$domain-cloud.json"; then
-            run_step "Cloud recon" "$python_bin" "$tools_dir/cloud_recon.py" --domain "$domain" --results-dir "$results_dir" --threads "$threads" \
-                && saved "Cloud Recon Results Saved To: $results_dir/$domain-cloud.txt" "$results_dir/$domain-cloud.txt"
+        if ! should_skip_resume "Cloud storage & DNS recon" "$results_dir/$target_slug-cloud.json"; then
+            run_step "Cloud recon" "$python_bin" "$tools_dir/cloud_recon.py" --domain "$target_slug" --results-dir "$results_dir" --threads "$threads" \
+                && saved "Cloud Recon Results Saved To: $results_dir/$target_slug-cloud.txt" "$results_dir/$target_slug-cloud.txt"
         fi
     fi
 
     if have cloud_enum; then
-        if ! should_skip_resume "cloud_enum" "$results_dir/$domain-cloud-enum.txt"; then
+        if ! should_skip_resume "cloud_enum" "$results_dir/$target_slug-cloud-enum.txt"; then
             local brand_kw="${domain%%.*}"
-            run_step "cloud_enum" cloud_enum -k "$brand_kw" -t "$threads" -l "$results_dir/$domain-cloud-enum.txt" \
-                && saved "cloud_enum Results Saved To: $results_dir/$domain-cloud-enum.txt" "$results_dir/$domain-cloud-enum.txt"
+            run_step "cloud_enum" cloud_enum -k "$brand_kw" -t "$threads" -l "$results_dir/$target_slug-cloud-enum.txt" \
+                && saved "cloud_enum Results Saved To: $results_dir/$target_slug-cloud-enum.txt" "$results_dir/$target_slug-cloud-enum.txt"
         fi
     fi
 
-    if have asnmap; then
-        if ! should_skip_resume "asnmap" "$results_dir/$domain-asnmap.txt"; then
-            run_step "asnmap" asnmap -d "$domain" -silent -o "$results_dir/$domain-asnmap.txt" \
-                && saved "asnmap Results Saved To: $results_dir/$domain-asnmap.txt" "$results_dir/$domain-asnmap.txt"
+    if [ "$is_ip_target" -eq 1 ]; then
+        info "Skipping asnmap (IP/CIDR target)"
+        skipped_steps+=("asnmap (IP/CIDR target)")
+    elif have asnmap; then
+        if ! should_skip_resume "asnmap" "$results_dir/$target_slug-asnmap.txt"; then
+            run_step "asnmap" asnmap -d "$domain" -silent -o "$results_dir/$target_slug-asnmap.txt" \
+                && saved "asnmap Results Saved To: $results_dir/$target_slug-asnmap.txt" "$results_dir/$target_slug-asnmap.txt"
         fi
     fi
 
-    if have nuclei; then
-        if ! should_skip_resume "Nuclei cloud scans" "$results_dir/nuclei-cloud-$domain.txt"; then
-            local -a nuclei_cloud_args=(-u "$target" -tags cloud,s3,exposure -c "$threads" "${pd_http_args[@]}" -o "$results_dir/nuclei-cloud-$domain.txt")
+    if [ -n "$target" ] && have nuclei; then
+        if ! should_skip_resume "Nuclei cloud scans" "$results_dir/nuclei-cloud-$target_slug.txt"; then
+            local -a nuclei_cloud_args=(-u "$target" -tags cloud,s3,exposure -c "$threads" "${pd_http_args[@]}" -o "$results_dir/nuclei-cloud-$target_slug.txt")
             [ -n "${INTERACTSH_SERVER:-}" ] && nuclei_cloud_args+=(-is "$INTERACTSH_SERVER")
             run_step "Nuclei (cloud)" nuclei "${nuclei_cloud_args[@]}" \
-                && saved "Nuclei Cloud Results Saved To: $results_dir/nuclei-cloud-$domain.txt" "$results_dir/nuclei-cloud-$domain.txt"
+                && saved "Nuclei Cloud Results Saved To: $results_dir/nuclei-cloud-$target_slug.txt" "$results_dir/nuclei-cloud-$target_slug.txt"
         fi
     fi
 }
@@ -1158,8 +1254,8 @@ scan_all() {
 # Executive Summary Report Generator
 # ---------------------------------------------------------------------------
 generate_summary() {
-    local summary_md=$results_dir/$domain-summary.md
-    local summary_html=$results_dir/$domain-summary.html
+    local summary_md=$results_dir/$target_slug-summary.md
+    local summary_html=$results_dir/$target_slug-summary.html
     local scan_end_time
     scan_end_time=$(date +%s)
     local scan_duration=$((scan_end_time - scan_start_time))
@@ -1168,54 +1264,54 @@ generate_summary() {
 
     # Extract metrics
     local sub_count=0
-    [ -f "$results_dir/subdomains-$domain.txt" ] && sub_count=$(wc -l < "$results_dir/subdomains-$domain.txt" 2>/dev/null || echo "0")
+    [ -f "$results_dir/subdomains-$target_slug.txt" ] && sub_count=$(wc -l < "$results_dir/subdomains-$target_slug.txt" 2>/dev/null || echo "0")
 
     local open_tcp_ports=""
-    if [ -f "$results_dir/$domain-tcp-scan.nmap" ]; then
-        open_tcp_ports=$(grep -E '^[0-9]+/tcp[[:space:]]+open' "$results_dir/$domain-tcp-scan.nmap" 2>/dev/null | awk '{print $1 " (" $3 ")"}' | paste -sd ", " -)
+    if [ -f "$results_dir/$target_slug-tcp-scan.nmap" ]; then
+        open_tcp_ports=$(grep -E '^[0-9]+/tcp[[:space:]]+open' "$results_dir/$target_slug-tcp-scan.nmap" 2>/dev/null | awk '{print $1 " (" $3 ")"}' | paste -sd ", " -)
     fi
     [ -z "$open_tcp_ports" ] && open_tcp_ports="None detected"
 
     local open_udp_ports=""
-    if [ -f "$results_dir/$domain-udp-scan.nmap" ]; then
-        open_udp_ports=$(grep -E '^[0-9]+/udp[[:space:]]+open' "$results_dir/$domain-udp-scan.nmap" 2>/dev/null | awk '{print $1 " (" $3 ")"}' | paste -sd ", " -)
+    if [ -f "$results_dir/$target_slug-udp-scan.nmap" ]; then
+        open_udp_ports=$(grep -E '^[0-9]+/udp[[:space:]]+open' "$results_dir/$target_slug-udp-scan.nmap" 2>/dev/null | awk '{print $1 " (" $3 ")"}' | paste -sd ", " -)
     fi
     [ -z "$open_udp_ports" ] && open_udp_ports="None / Not scanned"
 
     local nuclei_count=0
     local nuclei_high=0
-    if [ -f "$results_dir/nuclei-$domain.txt" ]; then
-        nuclei_count=$(wc -l < "$results_dir/nuclei-$domain.txt" 2>/dev/null || echo "0")
-        nuclei_high=$(grep -E -i '\[(critical|high)\]' "$results_dir/nuclei-$domain.txt" 2>/dev/null | wc -l || echo "0")
+    if [ -f "$results_dir/nuclei-$target_slug.txt" ]; then
+        nuclei_count=$(wc -l < "$results_dir/nuclei-$target_slug.txt" 2>/dev/null || echo "0")
+        nuclei_high=$(grep -E -i '\[(critical|high)\]' "$results_dir/nuclei-$target_slug.txt" 2>/dev/null | wc -l || echo "0")
     fi
 
     local waf_info="Unknown / None"
-    if [ -f "$results_dir/wafw00f-$domain.txt" ]; then
+    if [ -f "$results_dir/wafw00f-$target_slug.txt" ]; then
         local waf_line
-        waf_line=$(grep -E "(is behind|Site.*is protected)" "$results_dir/wafw00f-$domain.txt" 2>/dev/null | head -n 1)
+        waf_line=$(grep -E "(is behind|Site.*is protected)" "$results_dir/wafw00f-$target_slug.txt" 2>/dev/null | head -n 1)
         [ -n "$waf_line" ] && waf_info="$waf_line"
     fi
 
     local cms_info="Unknown / None"
-    if [ -f "$results_dir/cmsenum-$domain.txt" ]; then
+    if [ -f "$results_dir/cmsenum-$target_slug.txt" ]; then
         local cms_line
-        cms_line=$(grep -E "(WordPress|Joomla|Drupal|vBulletin)" "$results_dir/cmsenum-$domain.txt" 2>/dev/null | head -n 1)
+        cms_line=$(grep -E "(WordPress|Joomla|Drupal|vBulletin)" "$results_dir/cmsenum-$target_slug.txt" 2>/dev/null | head -n 1)
         [ -n "$cms_line" ] && cms_info="$cms_line"
     fi
 
     local cors_findings="None"
-    if [ -f "$results_dir/$domain-cors.csv" ]; then
+    if [ -f "$results_dir/$target_slug-cors.csv" ]; then
         local cors_count
-        cors_count=$(wc -l < "$results_dir/$domain-cors.csv" 2>/dev/null || echo "0")
+        cors_count=$(wc -l < "$results_dir/$target_slug-cors.csv" 2>/dev/null || echo "0")
         [ "$cors_count" -gt 1 ] && cors_findings="$((cors_count - 1)) potential misconfiguration(s) flagged"
     fi
 
     local api_urls_count=0
-    [ -f "$results_dir/$domain-api-urls.txt" ] && api_urls_count=$(wc -l < "$results_dir/$domain-api-urls.txt" 2>/dev/null || echo "0")
+    [ -f "$results_dir/$target_slug-api-urls.txt" ] && api_urls_count=$(wc -l < "$results_dir/$target_slug-api-urls.txt" 2>/dev/null || echo "0")
 
     local api_auth_bypass=0
-    if [ -f "$results_dir/$domain-api-authcheck.txt" ]; then
-        api_auth_bypass=$(grep -c "unauthenticated 200" "$results_dir/$domain-api-authcheck.txt" 2>/dev/null || echo "0")
+    if [ -f "$results_dir/$target_slug-api-authcheck.txt" ]; then
+        api_auth_bypass=$(grep -c "unauthenticated 200" "$results_dir/$target_slug-api-authcheck.txt" 2>/dev/null || echo "0")
     fi
 
     local scheme_display="N/A (API only)"
@@ -1276,7 +1372,7 @@ EOF
 ## Generated Artifacts
 
 EOF
-    for art in "$results_dir"/*"$domain"*; do
+    for art in "$results_dir"/*"$target_slug"*; do
         if [ -f "$art" ]; then
             echo "- \`$(basename "$art")\` ($(du -h "$art" 2>/dev/null | cut -f1))" >> "$summary_md"
         fi
@@ -1337,10 +1433,10 @@ EOF
     ok "Executive summary generated: $summary_md"
 
     if have python3 && [ -f "$working_dir/tools/export_reports.py" ]; then
-        local -a export_args=(--domain "$domain" --results-dir "$results_dir")
+        local -a export_args=(--domain "$target_slug" --results-dir "$results_dir")
         [ -n "$diff_file" ] && export_args+=(--diff "$diff_file")
         if python3 "$working_dir/tools/export_reports.py" "${export_args[@]}"; then
-            ok "Structured JSON & SARIF reports generated: $results_dir/$domain-findings.{json,sarif}"
+            ok "Structured JSON & SARIF reports generated: $results_dir/$target_slug-findings.{json,sarif}"
         else
             warn "JSON/SARIF export failed"
         fi
@@ -1371,8 +1467,8 @@ dispatch_email() {
                 -d "$domain" \
                 -t "$type" \
                 -m "$recipient" \
-                --summary-file "$results_dir/$domain-summary.md" \
-                --html-file "$results_dir/$domain-summary.html" \
+                --summary-file "$results_dir/$target_slug-summary.md" \
+                --html-file "$results_dir/$target_slug-summary.html" \
                 --results-dir "$results_dir" \
             && ok "Completion email dispatched to $recipient"
     fi
@@ -1393,8 +1489,8 @@ dispatch_webhooks() {
 
     local dur=$(( $(date +%s) - scan_start_time ))
     local sub_count=0 nuclei_count=0
-    [ -f "$results_dir/subdomains-$domain.txt" ] && sub_count=$(wc -l < "$results_dir/subdomains-$domain.txt" 2>/dev/null || echo "0")
-    [ -f "$results_dir/nuclei-$domain.txt" ] && nuclei_count=$(wc -l < "$results_dir/nuclei-$domain.txt" 2>/dev/null || echo "0")
+    [ -f "$results_dir/subdomains-$target_slug.txt" ] && sub_count=$(wc -l < "$results_dir/subdomains-$target_slug.txt" 2>/dev/null || echo "0")
+    [ -f "$results_dir/nuclei-$target_slug.txt" ] && nuclei_count=$(wc -l < "$results_dir/nuclei-$target_slug.txt" 2>/dev/null || echo "0")
 
     local msg="Parrot Recon completed for ${domain} (${type}) in ${dur}s | Subdomains: ${sub_count} | Nuclei alerts: ${nuclei_count} | Failed steps: ${#failed_steps[@]}"
 
@@ -1469,6 +1565,8 @@ for arg in "$@"; do
         --diff=*)         normalized_args+=("-D" "${arg#--diff=}") ;;
         --threads)        normalized_args+=("-T") ;;
         --threads=*)      normalized_args+=("-T" "${arg#--threads=}") ;;
+        --step-timeout)   normalized_args+=("-S") ;;
+        --step-timeout=*) normalized_args+=("-S" "${arg#--step-timeout=}") ;;
         --owasp)          normalized_args+=("-O") ;;
         *)                normalized_args+=("$arg") ;;
     esac
@@ -1476,7 +1574,7 @@ done
 unset _skip_next
 set -- "${normalized_args[@]}"
 
-while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:D:T:POrsuh" opt; do
+while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:D:T:S:POrsuh" opt; do
     case ${opt} in
         d )
             domain=${OPTARG}
@@ -1529,6 +1627,9 @@ while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:D:T:POrsuh" opt; do
         T )
             threads=${OPTARG}
             ;;
+        S )
+            step_timeout=${OPTARG}
+            ;;
         P )
             passive_mode=1
             ;;
@@ -1567,6 +1668,11 @@ if ! [[ "$threads" =~ ^[1-9][0-9]*$ ]]; then
     exit 1
 fi
 
+if [ -n "$step_timeout" ] && ! [[ "$step_timeout" =~ ^[1-9][0-9]*$ ]]; then
+    echo "${red}Invalid step timeout (--step-timeout): '$step_timeout' (must be a positive integer).${reset}"
+    exit 1
+fi
+
 if [ -n "$exclude_file" ] && [ ! -f "$exclude_file" ]; then
     echo "${red}Exclude file not found: $exclude_file${reset}"
     exit 1
@@ -1591,6 +1697,7 @@ if [ -n "$target_list" ]; then
         [ -n "$proxy_url" ] && child_args+=(-x "$proxy_url")
         [ -n "$rate_limit" ] && child_args+=(-R "$rate_limit")
         child_args+=(-T "$threads")
+        [ -n "$step_timeout" ] && child_args+=(--step-timeout "$step_timeout")
         [ "$passive_mode" -eq 1 ] && child_args+=(--passive)
         [ -n "$config_file" ] && child_args+=(--config "$config_file")
         [ "$resume_mode" -eq 1 ] && child_args+=(-r)
@@ -1607,11 +1714,19 @@ if [ -n "$target_list" ]; then
     exit "$list_rc"
 fi
 
-# Sanitize domain format (prevent metacharacter injections)
-if ! [[ "$domain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ]] || [[ "$domain" == *".."* ]]; then
-    echo "${red}Invalid domain format: '$domain'. Only valid hostnames are permitted.${reset}"
+# Sanitize target format (hostname, IPv4 address, or IPv4 CIDR)
+is_ip_target=0
+is_cidr_target=0
+if is_cidr "$domain"; then
+    is_ip_target=1
+    is_cidr_target=1
+elif is_ipv4 "$domain"; then
+    is_ip_target=1
+elif ! [[ "$domain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ]] || [[ "$domain" == *".."* ]]; then
+    echo "${red}Invalid target format: '$domain'. Only valid hostnames, IPv4 addresses, or IPv4 CIDRs are permitted.${reset}"
     exit 1
 fi
+target_slug=${domain//\//_}
 
 type=$(echo "$type" | tr '[:lower:]' '[:upper:]')
 
@@ -1646,9 +1761,11 @@ if [ ! -w "$results_dir" ]; then
 fi
 
 format_newline
-info "Domain Name: $domain"
+info "Target: $domain"
 ip_address=""
-if have host; then
+if [ "$is_ip_target" -eq 1 ]; then
+    ip_address="$domain"
+elif have host; then
     ip_address=$(host "$domain" 2>/dev/null | awk '/has address/ { print $4 ; exit }')
 elif have dig; then
     ip_address=$(dig +short A "$domain" 2>/dev/null | grep -E '^[0-9]+\.' | head -n1)
@@ -1663,12 +1780,21 @@ info "IP Address: $ip_address"
 
 scheme=""
 if [ "$type" = "WEB" ] || [ "$type" = "ALL" ]; then
-    scheme=$(detect_scheme "$domain")
-    if [ -z "$scheme" ]; then
-        err "$domain answered on neither https nor http - aborting web scan"
-        exit 1
+    if [ "$is_cidr_target" -eq 1 ]; then
+        info "CIDR target detected ($domain); per-host HTTP/HTTPS probing will run via httpx"
+    else
+        scheme=$(detect_scheme "$domain")
+        if [ -z "$scheme" ]; then
+            if [ "$is_ip_target" -eq 1 ]; then
+                warn "$domain answered on neither https nor http on default ports; continuing with port/service discovery"
+            else
+                err "$domain answered on neither https nor http - aborting web scan"
+                exit 1
+            fi
+        else
+            info "Scheme: $scheme://$domain"
+        fi
     fi
-    info "Scheme: $scheme://$domain"
 fi
 
 if [ "$type" = "ALL" ] && [ -z "$api_collection" ]; then

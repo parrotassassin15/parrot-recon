@@ -84,8 +84,8 @@ flowchart LR
 ```
 
 1. **Discovery & DNS:** Passive OSINT (`crt.sh`, `subfinder`, `sublist3r`), active permutations (`alterx` + `dnsx`), ASN/CIDR mapping (`asnmap`, `mapcidr`), and DNS/SPF/DMARC/AXFR checks.
-2. **Infra & External IPs (`NET`):** Fast port sweeps (`naabu` -> `nmap`), port-triggered service checks (`SMTP`, `SNMP`, `SMB`, `LDAP`), WAF detection, and subdomain takeover checks (`subzy`).
-3. **Web, API, AI & Cloud:** Live probing (`httpx`), crawling (`katana`, `gau`), param bucketing, `nuclei` (with optional `interactsh`), JS secret scanning, GraphQL/OpenAPI/AI/MCP probes, OAuth/desync/SSTI checks, SQL error probing, and `gowitness` screenshots.
+2. **Infra & External IPs (`NET`):** Fast port sweeps (`naabu` -> `nmap`), port-triggered service checks (`SMTP`, `SNMP`, `SMB`, `LDAP`, `FTP`, `SSH`, `Redis`, `Memcached`, `Elasticsearch`, `Docker`), WAF detection, and subdomain takeover checks (`subzy`).
+3. **Web, API, AI & Cloud:** Live probing (`httpx`), crawling (`katana`, `gau`), param bucketing, `nuclei` (with optional `interactsh`), JS secret scanning, GraphQL/OpenAPI/AI/MCP probes, OAuth/desync/SSTI checks, SQL error probing, pattern highlighting, and `gowitness` screenshots.
 4. **Reporting & Triage:** Exports normalized JSON, SARIF v2.1.0, delta diffs (`--diff`), Markdown/HTML summaries, optional SMTP/Slack/Discord alerts, and a local WebDAV dashboard.
 
 ---
@@ -95,7 +95,7 @@ flowchart LR
 | Mode | Focus | Key Modules |
 | :--- | :--- | :--- |
 | `WEB` | Full attack-surface & web recon | Subdomains, ASN/CIDR, `naabu`/`nmap`, `network_enum.py`, `httpx`/`katana`/`gau`, `nuclei`, `nikto`, `sslyze`, `shcheck`, `cors_scanner`, `secrets_and_api.py`, `hacktricks_checks.py`, `advanced_web_checks.py`, `main.go`, `gowitness` |
-| `NET` | External IP service enum (auto-run in `WEB`) | `tools/network_enum.py` (SMTP banner/`VRFY`, SNMPv1 `public`/`private`, SMB null-session, LDAP anon-bind) |
+| `NET` | External IP service enum (auto-run in `WEB`) | `tools/network_enum.py` (SMTP banner/`VRFY`, SNMPv1 `public`/`private`, SMB null-session, LDAP anon-bind, FTP, SSH, Redis, Memcached, Elasticsearch, Docker) |
 | `API` | OpenAPI / Postman security audit | Endpoint extraction (`-c`), `nmap --script=vuln`, `nikto`, unauthenticated `200` probe |
 | `CLOUD` | Cloud storage & SaaS exposure | `tools/cloud_recon.py` (AWS S3, Azure Blob, GCP Storage buckets + SaaS CNAME fingerprinting) |
 | `ALL` | Complete pipeline | Runs `API` (when `-c` is set), `WEB`, and `CLOUD` |
@@ -106,7 +106,7 @@ flowchart LR
 #### 1. Discovery, DNS & Infra
 - **Subdomains:** `tools/subenum.sh` (`crt.sh`, Certspotter, HackerTarget, RapidDNS, `subfinder`, `sublist3r`, plus `alterx` + `dnsx` when not `--passive`).
 - **Network & Takeovers:** `asnmap`, `mapcidr`, `naabu`, `nmap` (TCP `-sV -sC`, optional UDP `-u`), `wafw00f`, `subzy`.
-- **External IP Services:** `tools/network_enum.py` runs automatically on open ports `25`/`587` (SMTP), `161/udp` (SNMP), `139`/`445` (SMB), and `389`/`636` (LDAP).
+- **External IP Services:** `tools/network_enum.py` runs automatically on open ports for SMTP (`25`/`587`), SNMP (`161/udp`), SMB (`139`/`445`), LDAP (`389`/`636`), FTP (`21`), SSH (`22`), Redis (`6379`), Memcached (`11211`), Elasticsearch (`9200`), and Docker (`2375`/`2376`), and generates `<domain>-manual-commands.txt` for follow-up testing.
 
 #### 2. Web, API, AI & Active Probes
 - **Crawl & Triage:** `httpx`, `katana`, `gau`, plus `gf`-style parameter bucketing (`sqli`, `xss`, `ssrf`, `lfi`, `redirect`, `idor`).
@@ -115,6 +115,7 @@ flowchart LR
 - **Secrets & Modern Endpoints:** `tools/secrets_and_api.py` scans JS files for masked secrets and probes GraphQL, OpenAPI/Swagger, `/v1/models`, `/api/tags`, `/mcp`, and `/sse`.
 - **Deep Web & Mail Checks:** `tools/hacktricks_checks.py` (SPF/DMARC/AXFR, `.git`/`.env`/OIDC/Firebase, `X-Forwarded-Host` cache canary, GitHub leaks) and `tools/advanced_web_checks.py` (OAuth `redirect_uri`/`state`, HTTP desync, SSTI & prototype pollution).
 - **SQL Error Probe:** `tools/main.go` tests parameterized URLs with baseline diffing and DB error signatures.
+- **Pattern Highlighter:** `tools/pattern_highlighter.py` summarizes high-signal patterns across scan artifacts into `<domain>-patterns.txt`.
 - **Visual Triage:** `gowitness` captures screenshots of live URLs into `screenshots-<domain>/`.
 
 </details>
@@ -131,12 +132,13 @@ sudo ./parrot-recon.sh -d <domain> -t <WEB|API|CLOUD|ALL> [options]
 
 | Flag | Description | Default |
 | :--- | :--- | :--- |
-| `-d <domain>` / `-l <file>` | Target domain or file of domains | - |
+| `-d <target>` / `-l <file>` | Target domain, IPv4 address, or IPv4 CIDR (e.g. `192.0.2.0/24`), or file of targets | - |
 | `-t <mode>` | `WEB`, `API`, `CLOUD`, or `ALL` (**required**) | - |
 | `-w <wordlist>` | Wordlist for `ffuf` / `dirsearch` | - |
 | `-c <collection>` | OpenAPI (`.yaml`/`.yml`) or Postman (`.json`) file for `API` | - |
 | `-s` / `-p <port>` | Launch results dashboard & WebDAV server | Off / `8098` |
 | `-T, --threads <n>` | Concurrent threads/workers | `10` |
+| `--step-timeout <sec>` | Per-step timeout in seconds for external commands | - |
 | `--passive` | Passive OSINT only (zero active target traffic) | Off |
 | `--config <file>` | Load settings from a config file | `parrot-recon.cfg` |
 | `-D, --diff <file>` | Diff findings against a previous `*-findings.json` | - |
@@ -163,7 +165,7 @@ Copy `parrot-recon.cfg.example` to `parrot-recon.cfg` (auto-loaded on startup) o
 
 | Variable | Description |
 | :--- | :--- |
-| `RECON_THREADS` / `PASSIVE_ONLY` | Default thread count (`10`) and passive mode (`1`) |
+| `RECON_THREADS` / `PASSIVE_ONLY` / `STEP_TIMEOUT` | Default thread count (`10`), passive mode (`1`), and per-step timeout in seconds |
 | `INTERACTSH_SERVER` | Out-of-band `interactsh` URL passed to `nuclei -is` |
 | `GITHUB_TOKEN` | GitHub PAT for optional public code leak search |
 | `NVD_API_KEY` | Optional NIST NVD API v2.0 key for higher-rate CVE version lookups |
@@ -202,7 +204,9 @@ results/
 ├── <domain>-asnmap.txt                               ASN/CIDR mapping
 ├── <domain>-tcp-scan.{nmap,gnmap,xml}                Nmap TCP scan
 ├── <domain>-udp-scan.{nmap,gnmap,xml}                Nmap UDP scan (-u)
-├── <domain>-net-services.{txt,json}                  SMTP/SNMP/SMB/LDAP findings
+├── <domain>-net-services.{txt,json}                  SMTP/SNMP/SMB/LDAP/FTP/SSH/Redis/Memcached/ES/Docker findings
+├── <domain>-manual-commands.txt                      Suggested manual follow-up commands for open services
+├── <domain>-patterns.txt                             Highlighted high-signal patterns across scan outputs
 ├── <domain>-cves.{txt,json}                          Software/service version CVE matches (NVD API v2.0)
 ├── <domain>-httpx.txt                                Live HTTP probe results
 ├── <domain>-crawl-urls.txt                           Crawled URLs (katana + gau)
