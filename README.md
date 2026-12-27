@@ -122,6 +122,7 @@ sudo ./parrot-recon.sh -d <domain> -t <WEB|API|ALL> [options]
 | `-s` | Start the local results web dashboard & WebDAV server on completion. | Off |
 | `-p` | Listening port for the results server. | `8098` |
 | `-u` | Enable Nmap UDP top-100 port scan. | Off |
+| `-O`, `--owasp` | Enable OWASP active suite (`Injectus`, `XSRFProbe`, `FDsploit`, `jwt_tool`). | Off |
 | `-o` | Custom output directory. | `results/` |
 | `-e` | Out-of-scope exclusion file (domains/hosts/IPs). | — |
 | `-H` | Custom HTTP header (repeatable) for `httpx`/`katana`/`nuclei`/`ffuf`. | — |
@@ -151,6 +152,8 @@ sudo ./parrot-recon.sh -d <domain> -t <WEB|API|ALL> [options]
 | `SLACK_WEBHOOK_URL` | Slack incoming webhook URL for scan completion alerts. |
 | `DISCORD_WEBHOOK_URL` | Discord webhook URL for scan completion alerts. |
 | `CMSMAP_FULL` | Set to `1` to enable `cmsmap` full scan mode (`-F`). |
+| `OWASP_ENABLED` | Set to `1` to enable the OWASP active suite (`-O`/`--owasp`). |
+| `RECON_JWT` | JWT token for `jwt_tool.py` when `-O`/`--owasp` is enabled. |
 | `DORK_DELAY` | Delay in seconds between OSINT dorking requests. |
 
 ---
@@ -227,9 +230,9 @@ Tracked in [GitHub Issues](https://github.com/parrotassassin15/parrot-recon/issu
 - [x] **Live host & fast port pipeline**: `dnsx` (resolution + wildcard filtering), `httpx` (live web probing & tech stack), and `naabu` (fast port sweep before targeted `nmap -sV`).
 - [x] **JS & endpoint crawling**: `katana` / `gau` for JavaScript route and parameter harvesting.
 - [x] **Custom HTTP options**: Custom `-H` headers and `-x` SOCKS5/HTTP proxy support.
-- [ ] **OWASP automated attack suite toggles**: `tools/Injectus.py` (Open Redirect/CRLF), `tools/XSRFProbe` (CSRF), `tools/FDsploit` (LFI/traversal), and `tools/jwt_tool.py` (JWT checks).
+- [x] **OWASP automated attack suite toggles**: `tools/Injectus.py` (Open Redirect/CRLF), `tools/XSRFProbe` (CSRF), `tools/FDsploit` (LFI/traversal), and `tools/jwt_tool.py` (JWT checks) via `-O` / `--owasp`.
 - [x] **Multi-channel alerting webhooks**: Slack (`SLACK_WEBHOOK_URL`) and Discord (`DISCORD_WEBHOOK_URL`) completion alerts (Microsoft Teams and Telegram planned).
-- [ ] **Parallel stage execution** across independent OSINT / DNS stages.
+- [x] **Parallel stage execution** across independent OSINT / DNS and HTTP/TLS stages.
 
 ### Phase 3: Scale, CI/CD & Continuous Recon ([#4](https://github.com/parrotassassin15/parrot-recon/issues/4), [#5](https://github.com/parrotassassin15/parrot-recon/issues/5))
 - [x] **Scope, resume & CI/CD output**: Out-of-scope exclusions (`-e`), `--resume` (`-r`) checkpointing, and **JSON / SARIF v2.1.0** (`<domain>-findings.{json,sarif}`).

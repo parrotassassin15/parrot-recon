@@ -45,6 +45,7 @@ server_port=${RECON_PORT:-8098}
 threads=${RECON_THREADS:-10}
 enable_server=0
 enable_udp=0
+enable_owasp=${OWASP_ENABLED:-0}
 mail_recipient=""
 api_collection=""
 domain=""
@@ -211,6 +212,7 @@ usage() {
     echo "  -s               Launch local Results Web Server & WebDAV Explorer upon completion"
     echo "  -p <port>        Port for Results Web Server (default: 8098)"
     echo "  -u               Enable Nmap UDP port scan (top 100 ports; requires root)"
+    echo "  -O, --owasp      Enable OWASP active suite (Injectus, XSRFProbe, FDsploit, jwt_tool)"
     echo "  -o <dir>         Custom output directory (default: results/)"
     echo "  -e <file>        Exclude file of out-of-scope domains, hosts, or IPs"
     echo "  -H <header>      Custom HTTP header (repeatable; passed to httpx/katana/nuclei/ffuf)"
@@ -235,6 +237,8 @@ usage() {
     echo "  RECON_THREADS        Default concurrency/threads (default: 10)"
     echo "  RECON_SERVER_TOKEN   Bearer/Basic auth token for results web server"
     echo "  CMSMAP_FULL          Set to 1 to enable cmsmap fullscan (-F)"
+    echo "  OWASP_ENABLED        Set to 1 to enable OWASP active suite (-O/--owasp)"
+    echo "  RECON_JWT            JWT token for jwt_tool checks when -O/--owasp is set"
     exit 0
 }
 
@@ -874,6 +878,64 @@ web_scan() {
         fi
     fi
 
+    if [ "$enable_owasp" -eq 1 ]; then
+        if require_tool python3 "OWASP active suite"; then
+            step "Starting OWASP Automated Attack Suite (-O/--owasp)"
+            if [ -f "$tools_dir/Injectus.py" ]; then
+                if ! should_skip_resume "Injectus (Open Redirect/CRLF)" "$results_dir/$domain-injectus.txt"; then
+                    if [ -s "$crawl_urls_file" ]; then
+                        run_step "Injectus" bash -c 'python3 "$1" -f "$2" -w "$3" > "$4" 2>&1' _ "$tools_dir/Injectus.py" "$crawl_urls_file" "$threads" "$results_dir/$domain-injectus.txt" \
+                            && saved "Injectus Results Saved To: $results_dir/$domain-injectus.txt" "$results_dir/$domain-injectus.txt"
+                    else
+                        run_step "Injectus" bash -c 'python3 "$1" -u "$2" -w "$3" > "$4" 2>&1' _ "$tools_dir/Injectus.py" "$target" "$threads" "$results_dir/$domain-injectus.txt" \
+                            && saved "Injectus Results Saved To: $results_dir/$domain-injectus.txt" "$results_dir/$domain-injectus.txt"
+                    fi
+                fi
+            fi
+
+            if have xsrfprobe || [ -d "$tools_dir/XSRFProbe/xsrfprobe" ]; then
+                if ! should_skip_resume "XSRFProbe (CSRF)" "$results_dir/$domain-xsrfprobe.txt"; then
+                    if have xsrfprobe; then
+                        run_step "XSRFProbe" bash -c 'xsrfprobe -u "$1" -o "$2" > "$3" 2>&1' _ "$target" "$results_dir/$domain-xsrfprobe" "$results_dir/$domain-xsrfprobe.txt" \
+                            && saved "XSRFProbe Results Saved To: $results_dir/$domain-xsrfprobe.txt" "$results_dir/$domain-xsrfprobe.txt"
+                    else
+                        run_step "XSRFProbe" bash -c 'PYTHONPATH="$1" python3 -m xsrfprobe -u "$2" -o "$3" > "$4" 2>&1' _ "$tools_dir/XSRFProbe" "$target" "$results_dir/$domain-xsrfprobe" "$results_dir/$domain-xsrfprobe.txt" \
+                            && saved "XSRFProbe Results Saved To: $results_dir/$domain-xsrfprobe.txt" "$results_dir/$domain-xsrfprobe.txt"
+                    fi
+                fi
+            fi
+
+            if [ -f "$tools_dir/FDsploit/fdsploit.py" ]; then
+                if ! should_skip_resume "FDsploit (LFI/traversal)" "$results_dir/$domain-fdsploit.txt"; then
+                    run_step "FDsploit" bash -c 'python3 "$1" -u "$2" > "$3" 2>&1' _ "$tools_dir/FDsploit/fdsploit.py" "$target" "$results_dir/$domain-fdsploit.txt" \
+                        && saved "FDsploit Results Saved To: $results_dir/$domain-fdsploit.txt" "$results_dir/$domain-fdsploit.txt"
+                fi
+            fi
+
+            if [ -f "$tools_dir/jwt_tool.py" ]; then
+                local jwt_tok="${RECON_JWT:-}"
+                if [ -z "$jwt_tok" ]; then
+                    local h_item
+                    for h_item in "${http_headers[@]}"; do
+                        if [[ "$h_item" =~ ^[Aa]uthorization:[[:space:]]*[Bb]earer[[:space:]]+([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$ ]]; then
+                            jwt_tok="${BASH_REMATCH[1]}"
+                            break
+                        fi
+                    done
+                fi
+                if [ -n "$jwt_tok" ]; then
+                    if ! should_skip_resume "jwt_tool" "$results_dir/$domain-jwt.txt"; then
+                        run_step "jwt_tool" bash -c 'python3 "$1" "$2" -M at -t "$3" > "$4" 2>&1' _ "$tools_dir/jwt_tool.py" "$jwt_tok" "$target" "$results_dir/$domain-jwt.txt" \
+                            && saved "JWT Tool Results Saved To: $results_dir/$domain-jwt.txt" "$results_dir/$domain-jwt.txt"
+                    fi
+                else
+                    info "Skipping jwt_tool: no JWT supplied (set RECON_JWT or -H 'Authorization: Bearer <jwt>')"
+                    skipped_steps+=("jwt_tool (no JWT supplied)")
+                fi
+            fi
+        fi
+    fi
+
     return 0
 }
 
@@ -1189,12 +1251,13 @@ for arg in "$@"; do
         --diff=*)         normalized_args+=("-D" "${arg#--diff=}") ;;
         --threads)        normalized_args+=("-T") ;;
         --threads=*)      normalized_args+=("-T" "${arg#--threads=}") ;;
+        --owasp)          normalized_args+=("-O") ;;
         *)                normalized_args+=("$arg") ;;
     esac
 done
 set -- "${normalized_args[@]}"
 
-while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:D:T:rsuh" opt; do
+while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:D:T:Orsuh" opt; do
     case ${opt} in
         d )
             domain=${OPTARG}
@@ -1222,6 +1285,9 @@ while getopts ":d:l:t:w:c:m:p:o:e:H:x:R:D:T:rsuh" opt; do
             ;;
         u )
             enable_udp=1
+            ;;
+        O )
+            enable_owasp=1
             ;;
         o )
             results_dir=${OPTARG}
@@ -1296,6 +1362,7 @@ if [ -n "$target_list" ]; then
         [ -n "$api_collection" ] && child_args+=(-c "$api_collection")
         [ -n "$mail_recipient" ] && child_args+=(-m "$mail_recipient")
         [ "$enable_udp" -eq 1 ] && child_args+=(-u)
+        [ "$enable_owasp" -eq 1 ] && child_args+=(-O)
         [ -n "$exclude_file" ] && child_args+=(-e "$exclude_file")
         [ -n "$proxy_url" ] && child_args+=(-x "$proxy_url")
         [ -n "$rate_limit" ] && child_args+=(-R "$rate_limit")
